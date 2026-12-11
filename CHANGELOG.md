@@ -1,5 +1,12 @@
 # Change Log
 
+## [2.4.2](https://github.com/networknt/light-aws-lambda/tree/2.4.2) (2026-12-11)
+
+**Commits:**
+
+- upgrade to version 2.4.2 before release in patch branch ([4d9741a](https://github.com/networknt/light-aws-lambda/commit/4d9741a536708f3c1a36b4bf92d10f630c6a0180)) (by Steve Hu)
+- upgrade jackson to 2.22.4 from 2.22.3 ([2dd2030](https://github.com/networknt/light-aws-lambda/commit/2dd2030cb7571bba0dd4e776c4f9050a3b9c7326)) (by Steve Hu)
+
 ## [2.4.1](https://github.com/networknt/light-aws-lambda/tree/2.4.1) (2026-10-11)
 
 **Commits:**

@@ -227,9 +227,10 @@ public class RequestValidator {
     private Status validateHeader(final APIGatewayProxyRequestEvent requestEvent,
                                   final OpenApiOperation openApiOperation,
                                   final Parameter headerParameter) {
-        final Optional<String> headerValue = MapUtil.getValueIgnoreCase(requestEvent.getHeaders(), headerParameter.getName());
+        final Optional<String> headerValue = Optional.ofNullable(requestEvent.getHeaders())
+                .flatMap(headers -> MapUtil.getValueIgnoreCase(headers, headerParameter.getName()));
         if (headerValue.isEmpty()) {
-            if(headerParameter.getRequired()) {
+            if (headerParameter.isRequired()) {
                 return new Status(VALIDATOR_REQUEST_PARAMETER_HEADER_MISSING, headerParameter.getName(), openApiOperation.getPathString().original());
             }
         } else {

@@ -13,7 +13,6 @@ import java.nio.file.Path;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 
 class RequestHeaderValidationTest {
@@ -66,7 +65,21 @@ class RequestHeaderValidationTest {
                 """;
         assertNull(validateParameters(REQUIRED_TENANT, override, Map.of()));
         assertNull(validateParameters(REQUIRED_TENANT, override, Map.of("X-Tenant", "new")));
-        assertNotNull(validateParameters(REQUIRED_TENANT, override, Map.of("X-Tenant", "old")));
+        assertEquals(SchemaValidator.VALIDATOR_SCHEMA,
+                validateParameters(REQUIRED_TENANT, override, Map.of("X-Tenant", "old")).getCode());
+    }
+
+    @Test
+    void overridingOneHeaderKeepsOtherPathHeadersRequired() throws Exception {
+        String pathHeaders = REQUIRED_TENANT + """
+                ,{"name":"X-Region","in":"header","required":true,"schema":{"type":"string"}}
+                """;
+        String override = """
+                {"name":"x-tenant","in":"header","required":false,"schema":{"type":"string"}}
+                """;
+        assertEquals(RequestValidator.VALIDATOR_REQUEST_PARAMETER_HEADER_MISSING,
+                validateParameters(pathHeaders, override, Map.of()).getCode());
+        assertNull(validateParameters(pathHeaders, override, Map.of("X-Region", "west")));
     }
 
     @Test

@@ -59,7 +59,9 @@ public class RequestValidator {
 
         Status status = validateRequestParameters(requestEvent, requestPath, openApiOperation);
         if(status != null) return status;
-        String contentType = requestEvent.getHeaders() == null ? null : requestEvent.getHeaders().get(CONTENT_TYPE);
+        String contentType = Optional.ofNullable(requestEvent.getHeaders())
+                .flatMap(headers -> MapUtil.getValueIgnoreCase(headers, CONTENT_TYPE))
+                .orElse(null);
         if (contentType==null || contentType.startsWith("application/json")) {
             String body = requestEvent.getBody();
             // skip the body validation if body parser is not in the request chain.

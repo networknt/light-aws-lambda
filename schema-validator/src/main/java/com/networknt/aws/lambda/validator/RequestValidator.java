@@ -199,7 +199,18 @@ public class RequestValidator {
     }
 
     private Optional<Status> validatePathLevelHeaders(final APIGatewayProxyRequestEvent requestEvent, final OpenApiOperation openApiOperation) {
-        ValidationResult result = validateDeserializedValues(requestEvent, openApiOperation.getPathObject().getParameters(), ParameterType.HEADER);
+        // A matching operation header replaces both the path requirement and its schema.
+        Set<String> operationHeaders = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+        for (Parameter parameter : openApiOperation.getOperation().getParameters()) {
+            if (ParameterType.is(parameter.getIn(), ParameterType.HEADER)) {
+                operationHeaders.add(parameter.getName());
+            }
+        }
+        List<Parameter> inheritedHeaders = openApiOperation.getPathObject().getParameters().stream()
+                .filter(p -> ParameterType.is(p.getIn(), ParameterType.HEADER))
+                .filter(p -> !operationHeaders.contains(p.getName()))
+                .toList();
+        ValidationResult result = validateDeserializedValues(requestEvent, inheritedHeaders, ParameterType.HEADER);
 
         if (null!=result.getStatus() || result.getSkippedParameters().isEmpty()) {
             return Optional.ofNullable(result.getStatus());

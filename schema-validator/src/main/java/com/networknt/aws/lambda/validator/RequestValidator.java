@@ -62,7 +62,8 @@ public class RequestValidator {
         String contentType = Optional.ofNullable(requestEvent.getHeaders())
                 .flatMap(headers -> MapUtil.getValueIgnoreCase(headers, CONTENT_TYPE))
                 .orElse(null);
-        if (contentType==null || contentType.startsWith("application/json")) {
+        String jsonMediaType = "application/json";
+        if (contentType == null || contentType.regionMatches(true, 0, jsonMediaType, 0, jsonMediaType.length())) {
             String body = requestEvent.getBody();
             // skip the body validation if body parser is not in the request chain.
             if(body == null || validatorConfig.isSkipBodyValidation()) return null;

@@ -45,4 +45,13 @@ class ContentTypeValidationTest {
         assertEquals("ERR10015", validate(Map.of()).getCode());
         assertEquals("ERR10015", validate(null).getCode());
     }
+
+    @Test
+    void jsonMediaTypeIgnoresCaseWithOrWithoutParameters() throws Exception {
+        for (String type : new String[]{"Application/JSON", "APPLICATION/Json; charset=UTF-8"}) {
+            Status status = validate(Map.of("content-type", type));
+            assertNotNull(status, type);
+            assertEquals("ERR10015", status.getCode(), type);
+        }
+    }
 }

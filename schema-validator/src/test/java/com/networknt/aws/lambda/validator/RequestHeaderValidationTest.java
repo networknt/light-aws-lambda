@@ -13,16 +13,27 @@ import java.nio.file.Path;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 
 class RequestHeaderValidationTest {
     private Status validate(String required, Map<String, String> headers) throws Exception {
+        return validateParameters(
+                """
+                {"name":"X-Path","in":"header","schema":{"type":"string"}}
+                """,
+                """
+                {"name":"X-Operation","in":"header",%s"schema":{"type":"string"}}
+                """.formatted(required), headers);
+    }
+
+    private Status validateParameters(String pathParameter, String operationParameter, Map<String, String> headers) throws Exception {
         var spec = (OpenApi3) new OpenApiParser().parse("""
                 {"openapi":"3.0.3","info":{"title":"headers","version":"1"},
-                 "paths":{"/pets":{"parameters":[{"name":"X-Path","in":"header","schema":{"type":"string"}}],
-                 "get":{"parameters":[{"name":"X-Operation","in":"header",%s"schema":{"type":"string"}}],
+                 "paths":{"/pets":{"parameters":[%s],
+                 "get":{"parameters":[%s],
                  "responses":{"200":{"description":"OK"}}}}}}
-                """.formatted(required), Path.of("headers.json").toUri().toURL(), false);
+                """.formatted(pathParameter, operationParameter), Path.of("headers.json").toUri().toURL(), false);
         var path = spec.getPath("/pets");
         var normalized = new ApiNormalisedPath("/pets", "");
         var operation = new OpenApiOperation(normalized, path, "get", path.getOperation("get"));
@@ -42,5 +53,33 @@ class RequestHeaderValidationTest {
         assertEquals(RequestValidator.VALIDATOR_REQUEST_PARAMETER_HEADER_MISSING,
                 validate("\"required\":true,", null).getCode());
         assertNull(validate("\"required\":true,", Map.of("x-operation", "value")));
+    }
+
+    private static final String REQUIRED_TENANT = """
+            {"name":"X-Tenant","in":"header","required":true,"schema":{"type":"string","enum":["old"]}}
+            """;
+
+    @Test
+    void operationHeaderReplacesPathRequirementAndSchemaIgnoringCase() throws Exception {
+        String override = """
+                {"name":"x-tenant","in":"header","required":false,"schema":{"type":"string","enum":["new"]}}
+                """;
+        assertNull(validateParameters(REQUIRED_TENANT, override, Map.of()));
+        assertNull(validateParameters(REQUIRED_TENANT, override, Map.of("X-Tenant", "new")));
+        assertNotNull(validateParameters(REQUIRED_TENANT, override, Map.of("X-Tenant", "old")));
+    }
+
+    @Test
+    void otherParametersDoNotOverrideRequiredPathHeader() throws Exception {
+        String query = """
+                {"name":"X-Tenant","in":"query","schema":{"type":"string"}}
+                """;
+        String otherHeader = """
+                {"name":"X-Other","in":"header","schema":{"type":"string"}}
+                """;
+        assertEquals(RequestValidator.VALIDATOR_REQUEST_PARAMETER_HEADER_MISSING,
+                validateParameters(REQUIRED_TENANT, query, Map.of()).getCode());
+        assertEquals(RequestValidator.VALIDATOR_REQUEST_PARAMETER_HEADER_MISSING,
+                validateParameters(REQUIRED_TENANT, otherHeader, Map.of()).getCode());
     }
 }

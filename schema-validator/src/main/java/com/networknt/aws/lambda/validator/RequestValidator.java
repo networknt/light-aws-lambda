@@ -106,7 +106,7 @@ public class RequestValidator {
         if (value == null || value.isMissingNode()) {
             return new Status(CONTENT_TYPE_MISMATCH, JSON_MEDIA_TYPE);
         }
-        JsonNode schema = SchemaValidator.bodySchema((SchemaImpl) media.getSchema());
+        JsonNode schema = SchemaValidator.validationSchema((SchemaImpl) media.getSchema());
         if (schema == null || schema.isMissingNode()) {
             JsonNode source = Overlay.getParsedJson((MediaTypeImpl) media);
             if (source != null && source.isObject() && !source.has("schema")) return null;
@@ -304,15 +304,11 @@ public class RequestValidator {
 
 
     private Status validateParameterValue(final String value, final Parameter parameter) {
-        SchemaImpl model = (SchemaImpl) parameter.getSchema();
-        JsonNode schema = model == null ? null : Overlay.toJson(model);
+        JsonNode schema = SchemaValidator.validationSchema((SchemaImpl) parameter.getSchema());
         if (schema == null || schema.isMissingNode()) {
-            // The parser also emits a missing node for unresolved refs and unsupported keywords.
+            // A missing schema is permitted for content parameters, but a broken reference must fail.
             JsonNode source = Overlay.getParsedJson((ParameterImpl) parameter);
             if (source != null && source.isObject() && !source.has("schema")) return null;
-            // The model has followed any ref: an empty target is an empty object, a broken ref is a missing node.
-            JsonNode resolved = model == null ? null : Overlay.getParsedJson(model);
-            if (resolved != null && resolved.isObject() && resolved.isEmpty()) return null;
             LOG.error("Unable to load schema for {} parameter {}", parameter.getIn(), parameter.getName());
             return new Status(SchemaValidator.VALIDATOR_SCHEMA_INVALID_JSON, "Unable to load parameter schema");
         }

@@ -17,10 +17,12 @@
 package com.networknt.aws.lambda.validator;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.networknt.jsonoverlay.Overlay;
 import com.networknt.oas.model.OpenApi3;
 import com.networknt.oas.model.impl.OpenApi3Impl;
+import com.networknt.oas.model.impl.SchemaImpl;
 import com.networknt.schema.Error;
 import com.networknt.schema.Schema;
 import com.networknt.schema.SchemaRegistry;
@@ -77,9 +79,42 @@ public class SchemaValidator {
      *            for use in references.
      */
     public SchemaValidator(final OpenApi3 api) {
-        JsonNode components = api == null ? null : Overlay.toJson((OpenApi3Impl)api).get(COMPONENTS_FIELD);
+        OpenApi3Impl model = (OpenApi3Impl) api;
+        JsonNode components = model == null ? null : Overlay.toJson(model).get(COMPONENTS_FIELD);
         this.jsonNode = components == null ? null : components.deepCopy();
+        JsonNode source = model == null ? null : Overlay.getParsedJson(model);
+        if (jsonNode != null && source != null) {
+            restoreSchema(jsonNode.path("schemas"), source.path(COMPONENTS_FIELD).path("schemas"));
+        }
         this.pathType = PathType.JSON_POINTER;
+    }
+
+    static JsonNode bodySchema(SchemaImpl model) {
+        return model == null ? null : restoreSchema(Overlay.toJson(model), Overlay.getParsedJson(model));
+    }
+
+    // Work on a private serialization so edits to the model win over the original document.
+    // Empty schema nodes are lost during serialization, as is the unmodeled const keyword.
+    private static JsonNode restoreSchema(JsonNode current, JsonNode source) {
+        if (source == null || source.isMissingNode()) return current;
+        if (current == null || current.isMissingNode()) return source.deepCopy();
+        if (current instanceof ObjectNode object && source.isObject()) {
+            for (var field : object.properties()) {
+                JsonNode child = field.getValue();
+                JsonNode restored = restoreSchema(child, source.get(field.getKey()));
+                if (restored != child) object.set(field.getKey(), restored);
+            }
+            if (source.has("const") && !object.has("const")) {
+                object.set("const", source.get("const").deepCopy());
+            }
+        } else if (current instanceof ArrayNode array && source.isArray()) {
+            for (int i = 0; i < array.size(); i++) {
+                JsonNode child = array.get(i);
+                JsonNode restored = restoreSchema(child, source.get(i));
+                if (restored != child) array.set(i, restored);
+            }
+        }
+        return current;
     }
 
     /**

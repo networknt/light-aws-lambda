@@ -134,6 +134,7 @@ class RequestParameterTest {
         assertNull(validate("", filter.formatted(false), query("f", "a,1")));
         error("ERR11004", validate(filter.formatted(false), "", query("f", "a,bad")));
         error("ERR11004", validate(filter.formatted(false), "", query("f", "a")));
+        error("ERR11004", validate(filter.formatted(false), "", query("f", "a,bad,a,1")));
     }
 
     @Test
@@ -197,5 +198,93 @@ class RequestParameterTest {
                 """;
         assertNull(validate(ids, "", query("ids", "a,b")));
         error("ERR11004", validate(ids, ids.replace("false", "true"), query("ids", "a,b")));
+    }
+
+    private APIGatewayProxyRequestEvent repeated(String name, String... values) {
+        return new APIGatewayProxyRequestEvent().withMultiValueQueryStringParameters(Map.of(name, List.of(values)));
+    }
+
+    @Test
+    void complexCookiesAreNotTreatedAsScalarValues() throws Exception {
+        String array = """
+                {"in":"cookie","name":"ids","explode":false,"schema":{"type":"array","items":{"type":"integer"}}}
+                """;
+        String object = """
+                {"in":"cookie","name":"f","required":true,"schema":{"type":"object","properties":{"a":{"type":"integer"}}}}
+                """;
+        var event = new APIGatewayProxyRequestEvent().withHeaders(Map.of("Cookie", "ids=1,2; a=1"));
+        assertNull(validate(array, "", event));
+        assertNull(validate("", object, event));
+        error("ERR11001", validate(object + "," + COOKIE, "", event));
+    }
+
+    @Test
+    void nestedDeepObjectKeysPreserveThePropertyHierarchy() throws Exception {
+        String filter = """
+                {"in":"query","name":"f","style":"deepObject","schema":{"type":"object","required":["a"],
+                 "properties":{"a":{"type":"object","properties":{"b":{"type":"integer"}}}}}}
+                """;
+        assertNull(validate(filter, "", query("f[a][b]", "1")));
+        error("ERR11004", validate(filter, "", query("f[a][b]", "bad")));
+        var conflict = new APIGatewayProxyRequestEvent().withQueryStringParameters(Map.of("f[a]", "1", "f[a][b]", "2"));
+        error("ERR11004", validate(filter, "", conflict));
+    }
+
+    @Test
+    void repeatedArrayPropertiesPreserveAndValidateEveryItem() throws Exception {
+        String filter = """
+                {"in":"query","name":"f","style":"%s","explode":true,"schema":{"type":"object",
+                 "properties":{"a":{"type":"array","minItems":2,"items":{"type":"integer"}}}}}
+                """;
+        for (String style : List.of("form", "deepObject")) {
+            String key = style.equals("form") ? "a" : "f[a]";
+            assertNull(validate(filter.formatted(style), "", repeated(key, "1", "2")));
+            error("ERR11004", validate(filter.formatted(style), "", repeated(key, "bad", "2")));
+            error("ERR11004", validate(filter.formatted(style), "", query(key, "1")));
+        }
+    }
+
+    @Test
+    void emptyArrayIsPresentAndStillChecksMinItems() throws Exception {
+        String ids = """
+                {"in":"query","name":"ids","required":true,"allowEmptyValue":true,
+                 "schema":{"type":"array","minItems":0,"items":{"type":"integer"}}}
+                """;
+        assertNull(validate(ids, "", query("ids", "")));
+        error("ERR11004", validate(ids.replace(":0", ":1"), "", query("ids", "")));
+        error("ERR11000", validate(ids, "", new APIGatewayProxyRequestEvent()));
+    }
+
+    @Test
+    void recognizesArraysDeclaredThroughItemsOrAllOf() throws Exception {
+        for (String schema : List.of("""
+                {"items":{"type":"integer"},"minItems":2}
+                """, """
+                {"allOf":[{"type":"array","minItems":2},{"items":{"type":"integer"}}]}
+                """)) {
+            String ids = "{\"in\":\"query\",\"name\":\"ids\",\"schema\":" + schema + "}";
+            assertNull(validate(ids, "", repeated("ids", "1", "2")));
+            error("ERR11004", validate(ids, "", repeated("ids", "bad", "2")));
+        }
+    }
+
+    @Test
+    void requiredHeadersCanComeFromMultiValueHeadersAlone() throws Exception {
+        String header = """
+                {"in":"header","name":"X-Tenant","required":true,"schema":{"type":"string","enum":["east"]}}
+                """;
+        var event = new APIGatewayProxyRequestEvent().withMultiValueHeaders(Map.of("x-tenant", List.of("east")));
+        assertNull(validate(header, "", event));
+        event.setMultiValueHeaders(Map.of("X-TENANT", List.of("west", "east")));
+        error("ERR11004", validate("", header, event));
+    }
+
+    @Test
+    void repeatedScalarsCannotHideUncheckedValues() throws Exception {
+        String scalar = """
+                {"in":"query","name":"n","schema":{"type":"integer"}}
+                """;
+        error("ERR11004", validate(scalar, "", repeated("n", "bad", "1")));
+        error("ERR11004", validate(scalar, "", repeated("n", "1", "bad")));
     }
 }

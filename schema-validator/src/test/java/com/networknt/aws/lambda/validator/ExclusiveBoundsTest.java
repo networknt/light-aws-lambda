@@ -98,6 +98,18 @@ class ExclusiveBoundsTest {
     }
 
     @Test
+    void openApi30WithoutPatchNumberUsesBooleanModifiers() throws Exception {
+        var spec = (OpenApi3) new OpenApiParser().parse("""
+                {"openapi":"3.0","info":{"title":"bounds","version":"1"},"paths":{}}
+                """, Path.of("bounds.json").toUri().toURL(), false);
+        var mapper = com.networknt.config.Config.getInstance().getMapper();
+        var validator = new SchemaValidator(spec);
+        var schema = mapper.readTree(BOUNDS);
+        assertNull(validator.validate(mapper.readTree("5"), schema, false, false));
+        assertEquals("ERR11004", validator.validate(mapper.readTree("0"), schema, false, false).getCode());
+    }
+
+    @Test
     void openApi31DoesNotAcceptBooleanModifiers() throws Exception {
         var spec = (OpenApi3) new OpenApiParser().parse("""
                 {"openapi":"3.1.0","info":{"title":"bounds","version":"1"},"paths":{}}

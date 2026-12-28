@@ -720,4 +720,53 @@ class RequestParameterTest {
                 """;
         assertNull(validate("", empty, query("f[]", "")));
     }
+
+    @Test
+    void patternPropertiesRetainObjectAlongsideScalarAndArray() throws Exception {
+        String parameter = """
+                {"in":"query","name":"f","style":"deepObject","schema":{"type":"object",
+                 "patternProperties":{"^x":{"anyOf":[{"type":"integer"},{"type":"array","items":{"type":"integer"}},
+                 {"type":"object","required":["k"],"properties":{"k":{"enum":["v"]}}}]}}}}
+                """;
+        assertNull(validate("3.1.0", parameter, "", query("f[x1][k]", "v")));
+        assertNull(validate("3.1.0", "", parameter, query("f[x1]", "5")));
+        assertNull(validate("3.1.0", "", parameter, repeated("f[x1]", "1", "2")));
+        error("ERR11004", validate("3.1.0", parameter, "", query("f[x1][k]", "bad")));
+        error("ERR11004", validate("3.1.0", parameter, "", query("f[x1][other]", "v")));
+    }
+
+    @Test
+    void indexedPatternPropertiesTryArrayAndMapAndEnforceEveryMatch() throws Exception {
+        String parameter = """
+                {"in":"query","name":"f","style":"deepObject","schema":{"type":"object",
+                 "patternProperties":{"^x":{"oneOf":[{"type":"array","items":{"type":"integer"}},
+                 {"type":"object","required":["k"]}]},"1$":{"maxItems":2}}}}
+                """;
+        var event = new APIGatewayProxyRequestEvent();
+        assertNull(validate("3.1.0", "", parameter, event.withQueryStringParameters(
+                Map.of("f[x1][0]", "1", "f[x1][1]", "2"))));
+        assertNull(validate("3.1.0", parameter, "", query("f[x1][k]", "v")));
+        error("ERR11004", validate("3.1.0", parameter, "", query("f[x1][0]", "bad")));
+        error("ERR11004", validate("3.1.0", parameter, "", event.withQueryStringParameters(
+                Map.of("f[x1][0]", "1", "f[x1][1]", "2", "f[x1][2]", "3"))));
+    }
+
+    @Test
+    void repeatedNumericMapKeysCanHoldListsWithoutRelaxingScalarIndexes() throws Exception {
+        String parameter = """
+                {"in":"query","name":"f","style":"deepObject","schema":{"type":"object","properties":{
+                 "a":{"anyOf":[{"type":"array","items":{"type":"integer"}},
+                 {"type":"object","additionalProperties":{"type":"array","minItems":2,
+                 "items":{"type":"string","pattern":"^[xy]$"}}}]}}}}
+                """;
+        for (String key : List.of("f[a][x]", "f[a][5]", "f[a][5][]")) {
+            assertNull(validate(parameter, "", repeated(key, "x", "y")));
+            error("ERR11004", validate("", parameter, repeated(key, "x", "bad")));
+        }
+        String scalar = """
+                {"in":"query","name":"f","style":"deepObject","schema":{"type":"object","properties":{
+                 "a":{"type":"array","items":{"type":"integer"}}}}}
+                """;
+        error("ERR11004", validate(scalar, "", repeated("f[a][5]", "1", "2")));
+    }
 }

@@ -343,7 +343,7 @@ public class RequestValidator {
     private static final class ParameterShape {
         private final List<Schema> declarations = new ArrayList<>();
         private final Set<Schema> branches = Collections.newSetFromMap(new IdentityHashMap<>());
-        private final List<JsonNode> mixedPatterns = new ArrayList<>();
+        private final List<JsonNode> matchingPatterns = new ArrayList<>();
         private boolean scalar;
         private boolean array;
         private boolean object;
@@ -396,41 +396,37 @@ public class RequestValidator {
             return branches.stream().anyMatch(Schema::hasProperties);
         }
 
-        ParameterShape property(String name, boolean allowAdditional) {
-            ParameterShape result = new ParameterShape(null);
-            for (Schema branch : branches) {
-                if (branch.hasProperty(name)) {
-                    result.include(branch.getProperty(name));
-                } else if (allowAdditional) {
-                    JsonNode source = Overlay.getParsedJson((SchemaImpl) branch);
-                    if (source != null && source.path("additionalProperties").isObject()) {
-                        result.include(branch.getAdditionalPropertiesSchema());
-                    }
-                }
-            }
-            return result;
+        void includePattern(JsonNode schema, Set<SchemaValidator.Shape> shapes) {
+            matchingPatterns.add(schema);
+            scalar |= shapes.contains(SchemaValidator.Shape.SCALAR);
+            array |= shapes.contains(SchemaValidator.Shape.ARRAY);
+            object |= shapes.contains(SchemaValidator.Shape.OBJECT);
         }
     }
 
-    // The OpenAPI overlay does not model patternProperties. Read matching
-    // alternatives from the source and leave final validation to the full schema.
+    // The overlay does not model patternProperties. Explicit properties and all
+    // matching patterns apply together. Only unmatched keys use additionalProperties.
     private ParameterShape queryProperty(ParameterShape parent, String name, boolean allowAdditional) {
-        ParameterShape property = parent.property(name, allowAdditional);
-        if (!allowAdditional) return property;
+        ParameterShape property = new ParameterShape(null);
         for (Schema branch : parent.branches) {
+            boolean declared = branch.hasProperty(name);
+            if (declared) property.include(branch.getProperty(name));
+            if (!allowAdditional) continue;
             JsonNode source = Overlay.getParsedJson((SchemaImpl) branch);
-            if (source == null || !source.has("patternProperties")) continue;
-            for (var entry : source.get("patternProperties").properties()) {
-                if (!schemaValidator.isMixedScalarArray(entry.getValue())) continue;
+            if (source == null) continue;
+            boolean matched = false;
+            for (var entry : source.path("patternProperties").properties()) {
                 try {
                     if (Pattern.compile(entry.getKey()).matcher(name).find()) {
-                        property.mixedPatterns.add(entry.getValue());
-                        property.array = true;
-                        property.scalar = true;
+                        matched = true;
+                        property.includePattern(entry.getValue(), schemaValidator.queryShapes(entry.getValue()));
                     }
                 } catch (java.util.regex.PatternSyntaxException ignored) {
                     // Let schema validation report invalid expressions.
                 }
+            }
+            if (!declared && !matched && source.path("additionalProperties").isObject()) {
+                property.include(branch.getAdditionalPropertiesSchema());
             }
         }
         return property;
@@ -488,6 +484,16 @@ public class RequestValidator {
                         if (anonymous >= 0) return invalidQuery(parameter);
                         anonymous = i;
                     }
+                    // A repeated numeric leaf can be a list-valued map entry,
+                    // even when the array alternative has scalar items.
+                    if (property.object && i == names.length - 1 && !names[i].isEmpty()
+                            && (brackets || entry.getValue().size() > 1)) {
+                        ParameterShape value = queryProperty(property, names[i], true);
+                        if (value.array) {
+                            property = value;
+                            continue;
+                        }
+                    }
                     property = property.items();
                 } else {
                     if (property.array && !property.object) return invalidQuery(parameter);
@@ -540,10 +546,10 @@ public class RequestValidator {
 
     private boolean matchesScalar(ParameterShape property, JsonNode field, Parameter parameter) {
         if (field == null) return false;
-        for (JsonNode pattern : property.mixedPatterns) {
+        for (JsonNode pattern : property.matchingPatterns) {
             if (schemaValidator.validateQuery(field, pattern, parameter.getName()) != null) return false;
         }
-        if (!property.mixedPatterns.isEmpty()) return true;
+        if (property.branches.isEmpty()) return !property.matchingPatterns.isEmpty();
         for (Schema branch : property.branches) {
             JsonNode schema = SchemaValidator.validationSchema((SchemaImpl) branch);
             if (SchemaValidator.hasScalarType(schema)
@@ -584,6 +590,16 @@ public class RequestValidator {
             if (!entry.getKey().matches("0|[1-9][0-9]*")) return rows;
         }
         JsonNode array = compactRows(rows);
+        for (JsonNode pattern : shape.matchingPatterns) {
+            if (schemaValidator.validateQuery(array, pattern, parameter.getName()) != null) return rows;
+        }
+        if (!shape.matchingPatterns.isEmpty()) {
+            for (Schema declaration : shape.declarations) {
+                JsonNode schema = SchemaValidator.validationSchema((SchemaImpl) declaration);
+                if (schema != null && schemaValidator.validateQuery(array, schema, parameter.getName()) != null) return rows;
+            }
+            return array;
+        }
         for (Schema declaration : shape.declarations) {
             JsonNode schema = SchemaValidator.validationSchema((SchemaImpl) declaration);
             if (schema != null && schemaValidator.acceptsQueryArray(schema, array, parameter.getName())) return array;

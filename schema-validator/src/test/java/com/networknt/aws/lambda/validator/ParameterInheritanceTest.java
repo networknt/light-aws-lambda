@@ -127,6 +127,47 @@ class ParameterInheritanceTest {
     }
 
     @Test
+    void namedAndFallbackPathSegmentsDecodeOnce() throws Exception {
+        String parameter = """
+                {"in":"path","name":"petId","required":true,
+                 "schema":{"type":"string","enum":["New York+50%+%20"]}}
+                """;
+        String encoded = "New%20York%2B50%25+%2520";
+        String route = "/stores/main/pets/" + encoded;
+        for (boolean inherited : new boolean[]{true, false}) {
+            String path = inherited ? parameter : PATH_PARAMETERS;
+            String operation = inherited ? "" : parameter;
+            assertNull(validate(path, operation, null, Map.of("petId", encoded), null, route));
+            assertNull(validate(path, operation, null, Map.of("proxy", "pets/" + encoded), null, route));
+            assertNull(validate(path, operation, null, Map.of("petId", "New York+50%+%20"), null, route));
+            assertEquals(SchemaValidator.VALIDATOR_SCHEMA,
+                    validate(path, operation, null, Map.of("petId", "other"), null, route).getCode());
+        }
+    }
+
+    @Test
+    void alreadyDecodedNamedPercentEscapeIsNotDecodedAgain() throws Exception {
+        String parameter = """
+                {"in":"path","name":"petId","required":true,"schema":{"type":"string","enum":["%20"]}}
+                """;
+        assertNull(validate(parameter, "", null, Map.of("petId", "%20"), null, "/stores/main/pets/%2520"));
+        assertEquals(SchemaValidator.VALIDATOR_SCHEMA,
+                validate(parameter, "", null, Map.of("petId", "%20"), null, "/stores/main/pets/%20").getCode());
+    }
+
+    @Test
+    void pathSegmentsUseUtf8AndPreserveMalformedEscapes() throws Exception {
+        String parameter = """
+                {"in":"path","name":"petId","required":true,"schema":{"type":"string","enum":["café","bad%2"]}}
+                """;
+        for (String value : new String[]{"caf%C3%A9", "bad%2"}) {
+            String route = "/stores/main/pets/" + value;
+            assertNull(validate(parameter, "", null, Map.of("petId", value), null, route));
+            assertNull(validate(parameter, "", null, null, null, route));
+        }
+    }
+
+    @Test
     void brokenSchemaReferenceFailsValidation() throws Exception {
         assertInvalidSchema("""
                 {"$ref":"#/components/schemas/Unknown"}

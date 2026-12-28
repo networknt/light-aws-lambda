@@ -115,7 +115,7 @@ public class LambdaSchemaValidator {
             logger.debug("error info:" + body);
         }
         return new APIGatewayProxyResponseEvent()
-                .withHeaders(Map.of("Content-Type", CONTENT_TYPE))
+                .withHeaders(new HashMap<>(Map.of("Content-Type", CONTENT_TYPE)))
                 .withStatusCode(statusCode)
                 .withBody(body);
     }

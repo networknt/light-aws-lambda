@@ -57,6 +57,7 @@ public class SchemaValidator {
     static final String VALIDATOR_SCHEMA = "ERR11004";
 
     private final JsonNode jsonNode;
+    private final boolean openApi30;
     private final PathType pathType;
     private final Map<ValidationProfile, SchemaRegistry> registries = new ConcurrentHashMap<>();
 
@@ -80,11 +81,15 @@ public class SchemaValidator {
      */
     public SchemaValidator(final OpenApi3 api) {
         OpenApi3Impl model = (OpenApi3Impl) api;
+        this.openApi30 = api == null || (api.getOpenApi() != null && api.getOpenApi().startsWith("3.0."));
         JsonNode components = model == null ? null : Overlay.toJson(model).get(COMPONENTS_FIELD);
         this.jsonNode = components == null ? null : components.deepCopy();
         JsonNode source = model == null ? null : Overlay.getParsedJson(model);
         if (jsonNode != null && source != null) {
             restoreSchema(jsonNode.path("schemas"), source.path(COMPONENTS_FIELD).path("schemas"));
+        }
+        if (openApi30 && jsonNode != null) {
+            jsonNode.path("schemas").forEach(SchemaValidator::normalizeBounds);
         }
         this.pathType = PathType.JSON_POINTER;
     }
@@ -145,6 +150,33 @@ public class SchemaValidator {
         return doValidate(value, schema, true, false, validationPathType, instanceLocation);
     }
 
+    // OpenAPI 3.0 uses boolean modifiers. Draft 2020-12 expects the limit itself.
+    // Visit only schema positions, never literal objects in enum, const, default or examples.
+    private static void normalizeBounds(JsonNode schema) {
+        if (!(schema instanceof ObjectNode object)) return;
+        normalizeBound(object, "minimum", "exclusiveMinimum");
+        normalizeBound(object, "maximum", "exclusiveMaximum");
+        for (var field : object.properties()) {
+            JsonNode child = field.getValue();
+            switch (field.getKey()) {
+                case "properties", "allOf", "anyOf", "oneOf" -> child.forEach(SchemaValidator::normalizeBounds);
+                case "items", "additionalProperties", "not" -> normalizeBounds(child);
+            }
+        }
+    }
+
+    private static void normalizeBound(ObjectNode schema, String bound, String exclusive) {
+        JsonNode flag = schema.get(exclusive);
+        if (flag == null || !flag.isBoolean()) return;
+        if (!flag.asBoolean()) {
+            schema.remove(exclusive);
+        } else if (schema.path(bound).isNumber()) {
+            JsonNode limit = schema.get(bound);
+            schema.remove(bound);
+            schema.set(exclusive, limit);
+        }
+    }
+
     private Status doValidate(final JsonNode value, final JsonNode schema, boolean typeLoose,
                               boolean nullableKeywordEnabled, PathType validationPathType,
                               NodePath instanceLocation) {
@@ -153,6 +185,7 @@ public class SchemaValidator {
         List<Error> processingReport = null;
         try {
             JsonNode validationSchema = schema.deepCopy();
+            if (openApi30) normalizeBounds(validationSchema);
             if(jsonNode != null) {
                 ((ObjectNode)validationSchema).set(COMPONENTS_FIELD, jsonNode.deepCopy());
             }

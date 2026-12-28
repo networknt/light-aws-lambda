@@ -10,7 +10,9 @@ import com.networknt.status.Status;
 import org.junit.jupiter.api.Test;
 
 import java.nio.file.Path;
+import java.util.List;
 import java.util.Map;
+import java.util.StringJoiner;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -93,5 +95,46 @@ class ContentTypeValidationTest {
                     validate(xml, Map.of("Content-Type", type), "{}").getCode(), type);
         }
         assertEquals(RequestValidator.CONTENT_TYPE_MISMATCH, validate(xml, Map.of(), "{}").getCode());
+    }
+
+    @Test
+    void mediaTypeRangesAcceptJson() throws Exception {
+        for (String range : new String[]{"*/*", "application/*", "Application/*; charset=utf-8"}) {
+            String content = """
+                    "%s":{"schema":{"type":"object","required":["name"]}}
+                    """.formatted(range);
+            for (var headers : List.of(Map.of("Content-Type", "application/json"),
+                    Map.of("Content-Type", "Application/JSON"), Map.<String, String>of())) {
+                assertNull(validate(content, headers, "{\"name\":\"cat\"}"), range);
+                assertEquals(SchemaValidator.VALIDATOR_SCHEMA, validate(content, headers, "{}").getCode(), range);
+            }
+        }
+    }
+
+    @Test
+    void mostSpecificJsonMediaTypeWins() throws Exception {
+        // listed from least to most specific, so the first key must not win.
+        String[] keys = {"*/*", "application/*", "application/json; version=2", "application/json"};
+        for (int last = 1; last < keys.length; last++) {
+            var content = new StringJoiner(",");
+            for (int i = 0; i <= last; i++) {
+                content.add("""
+                        "%s":{"schema":{"type":"object","required":["key%d"]}}
+                        """.formatted(keys[i], i));
+            }
+            var headers = Map.of("Content-Type", "application/json");
+            assertNull(validate(content.toString(), headers, "{\"key%d\":1}".formatted(last)), keys[last]);
+            assertEquals(SchemaValidator.VALIDATOR_SCHEMA,
+                    validate(content.toString(), headers, "{\"key0\":1}").getCode(), keys[last]);
+        }
+    }
+
+    @Test
+    void otherMediaTypeRangesDoNotAcceptJson() throws Exception {
+        String content = """
+                "text/*":{"schema":{"type":"object"}}
+                """;
+        assertEquals(RequestValidator.CONTENT_TYPE_MISMATCH,
+                validate(content, Map.of("Content-Type", "application/json"), "{}").getCode());
     }
 }

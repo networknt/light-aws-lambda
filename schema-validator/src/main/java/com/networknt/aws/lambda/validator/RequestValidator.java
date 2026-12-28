@@ -113,16 +113,20 @@ public class RequestValidator {
     }
 
     /**
-     * Find the JSON media type of a request body. An exact key wins, then a key that differs only in case or parameters.
+     * Find the media type that applies to a JSON request body. The most specific key wins: an exact key, a key that
+     * differs only in case or parameters, then the application/* and *&#47;* ranges.
      */
     private static MediaType findJsonMediaType(final RequestBody specBody) {
         final MediaType exact = specBody.getContentMediaType(JSON_MEDIA_TYPE);
         if (exact != null) return exact;
-        return specBody.getContentMediaTypes().keySet().stream()
-                .filter(key -> JSON_MEDIA_TYPE.equalsIgnoreCase(key.split(";", 2)[0].trim()))
-                .findFirst()
-                .map(specBody::getContentMediaType)
-                .orElse(null);
+        for (String candidate : List.of(JSON_MEDIA_TYPE, "application/*", "*/*")) {
+            for (String key : specBody.getContentMediaTypes().keySet()) {
+                if (candidate.equalsIgnoreCase(key.split(";", 2)[0].trim())) {
+                    return specBody.getContentMediaType(key);
+                }
+            }
+        }
+        return null;
     }
 
     private Status validateRequestParameters(final APIGatewayProxyRequestEvent requestEvent, final NormalisedPath requestPath, final OpenApiOperation openApiOperation) {

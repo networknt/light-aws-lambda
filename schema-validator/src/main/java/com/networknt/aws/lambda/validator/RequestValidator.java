@@ -20,7 +20,9 @@ import com.networknt.utility.StringUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.net.URLDecoder;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.StandardCharsets;
 import java.util.*;
 
 import static com.networknt.aws.lambda.utility.HeaderKey.CONTENT_TYPE;
@@ -161,38 +163,57 @@ public class RequestValidator {
 
     private Status validatePathParameters(final APIGatewayProxyRequestEvent requestEvent, final NormalisedPath requestPath,
                                           final OpenApiOperation openApiOperation, final Collection<Parameter> parameters) {
-        ValidationResult result = validateDeserializedValues(requestEvent, parameters, ParameterType.PATH);
+        NormalisedPath template = openApiOperation.getPathString();
+        for (Parameter parameter : parameters) {
+            if (!ParameterType.is(parameter.getIn(), ParameterType.PATH)) continue;
 
-        if (null!=result.getStatus() || result.getSkippedParameters().isEmpty()) {
-            return result.getStatus();
-        }
+            String name = parameter.getName();
+            String value = getDeserializedValue(requestEvent, name, ParameterType.PATH);
+            for (int i = 0; i < template.parts().size() && i < requestPath.parts().size(); i++) {
+                if (!template.isParam(i) || !name.equals(template.paramName(i))) continue;
 
-        // validate values that cannot be deserialized or do not need to be deserialized
-        for (int i = 0; i < openApiOperation.getPathString().parts().size(); i++) {
-            if (!openApiOperation.getPathString().isParam(i)) {
-                continue;
-            }
-
-            final String paramName = openApiOperation.getPathString().paramName(i);
-            final Optional<Parameter> parameter = result.getSkippedParameters()
-                    .stream()
-                    .filter(p -> p.getName().equals(paramName))
-                    .findFirst();
-
-            if (parameter.isPresent()) {
-                String paramValue = requestPath.part(i); // If it can't be UTF-8 decoded, use directly.
-                try {
-                    // URLDecoder reads a plus sign as a space, but it is a literal character in a path.
-                    paramValue = URLDecoder.decode(requestPath.part(i).replace("+", "%2B"), "UTF-8");
-                } catch (Exception e) {
-                    LOG.info("Path parameter cannot be decoded, it will be used directly");
+                // lambda-invoker forwards already-decoded Undertow values without a request context.
+                String segment = requestPath.part(i);
+                if (value == null) value = segment;
+                // A distinct named value may already be decoded even on Gateway events.
+                if (requestEvent.getRequestContext() != null && value.equals(segment)) {
+                    value = decodePathSegment(segment);
                 }
-
-                Status status = validateParameterValue(paramValue, parameter.get());
+                break;
+            }
+            if (value != null) {
+                Status status = validateParameterValue(value, parameter);
                 if (status != null) return status;
             }
         }
         return null;
+    }
+
+    private static String decodePathSegment(String segment) {
+        if (segment.indexOf('%') < 0) return segment;
+
+        // Decode each run of escaped bytes strictly. Literal text (including '+') stays intact.
+        var decoder = StandardCharsets.UTF_8.newDecoder();
+        var bytes = ByteBuffer.allocate(segment.length() / 3);
+        var decoded = new StringBuilder(segment.length());
+        try {
+            for (int i = 0; i < segment.length();) {
+                if (segment.charAt(i) != '%') {
+                    decoded.append(segment.charAt(i++));
+                    continue;
+                }
+                bytes.clear();
+                do {
+                    if (segment.length() - i < 3) return segment;
+                    bytes.put((byte) HexFormat.fromHexDigits(segment, i + 1, i + 3));
+                    i += 3;
+                } while (i < segment.length() && segment.charAt(i) == '%');
+                decoded.append(decoder.decode(bytes.flip()));
+            }
+            return decoded.toString();
+        } catch (IllegalArgumentException | CharacterCodingException e) {
+            return segment;
+        }
     }
 
     private Status validateQueryParameters(final APIGatewayProxyRequestEvent requestEvent,

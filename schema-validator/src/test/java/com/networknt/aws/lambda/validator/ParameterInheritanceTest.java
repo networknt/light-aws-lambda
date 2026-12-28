@@ -34,6 +34,13 @@ class ParameterInheritanceTest {
 
     private Status validate(String pathParameters, String operationParameters, Map<String, String> query,
                             Map<String, String> pathValues, Map<String, String> headers, String requestPath) throws Exception {
+        return validate(pathParameters, operationParameters, query, pathValues, headers, requestPath,
+                new APIGatewayProxyRequestEvent.ProxyRequestContext());
+    }
+
+    private Status validate(String pathParameters, String operationParameters, Map<String, String> query,
+                            Map<String, String> pathValues, Map<String, String> headers, String requestPath,
+                            APIGatewayProxyRequestEvent.ProxyRequestContext context) throws Exception {
         var spec = (OpenApi3) new OpenApiParser().parse("""
                 {"openapi":"3.0.3","info":{"title":"inheritance","version":"1"},
                  "components":{"schemas":{"Pet":{"type":"object"},"Any":{},
@@ -45,7 +52,7 @@ class ParameterInheritanceTest {
         var path = spec.getPath(ROUTE);
         var operation = new OpenApiOperation(new ApiNormalisedPath(ROUTE, ""), path, "get", path.getOperation("get"));
         var request = new APIGatewayProxyRequestEvent().withPath(requestPath).withHttpMethod("GET")
-                .withQueryStringParameters(query).withPathParameters(pathValues).withHeaders(headers);
+                .withQueryStringParameters(query).withPathParameters(pathValues).withHeaders(headers).withRequestContext(context);
         return new RequestValidator(new SchemaValidator(spec), ValidatorConfig.load())
                 .validateRequest(new ApiNormalisedPath(request.getPath(), ""), request, operation);
     }
@@ -124,6 +131,76 @@ class ParameterInheritanceTest {
         }
         assertEquals(SchemaValidator.VALIDATOR_SCHEMA,
                 validate(parameter, "", null, null, null, "/stores/main/pets/a+b+c").getCode());
+    }
+
+    @Test
+    void namedAndFallbackPathSegmentsDecodeOnce() throws Exception {
+        String parameter = """
+                {"in":"path","name":"petId","required":true,
+                 "schema":{"type":"string","enum":["New York+50%+%20"]}}
+                """;
+        String encoded = "New%20York%2B50%25+%2520";
+        String route = "/stores/main/pets/" + encoded;
+        for (boolean inherited : new boolean[]{true, false}) {
+            String path = inherited ? parameter : PATH_PARAMETERS;
+            String operation = inherited ? "" : parameter;
+            assertNull(validate(path, operation, null, Map.of("petId", encoded), null, route));
+            assertNull(validate(path, operation, null, Map.of("proxy", "pets/" + encoded), null, route));
+            assertNull(validate(path, operation, null, Map.of("petId", "New York+50%+%20"), null, route));
+            assertEquals(SchemaValidator.VALIDATOR_SCHEMA,
+                    validate(path, operation, null, Map.of("petId", "other"), null, route).getCode());
+        }
+    }
+
+    @Test
+    void alreadyDecodedNamedPercentEscapeIsNotDecodedAgain() throws Exception {
+        String parameter = """
+                {"in":"path","name":"petId","required":true,"schema":{"type":"string","enum":["%20"]}}
+                """;
+        assertNull(validate(parameter, "", null, Map.of("petId", "%20"), null, "/stores/main/pets/%2520"));
+        assertEquals(SchemaValidator.VALIDATOR_SCHEMA,
+                validate(parameter, "", null, Map.of("petId", "%20"), null, "/stores/main/pets/%20").getCode());
+    }
+
+    @Test
+    void pathSegmentsUseUtf8AndPreserveMalformedEscapes() throws Exception {
+        String parameter = """
+                {"in":"path","name":"petId","required":true,"schema":{"type":"string","enum":["café","bad%2"]}}
+                """;
+        for (String value : new String[]{"caf%C3%A9", "bad%2"}) {
+            String route = "/stores/main/pets/" + value;
+            assertNull(validate(parameter, "", null, Map.of("petId", value), null, route));
+            assertNull(validate(parameter, "", null, null, null, route));
+        }
+    }
+
+    @Test
+    void invokerPathValuesAlreadyDecodedByUndertowStayLiteral() throws Exception {
+        // Undertow has decoded %2541 to %41 before lambda-invoker builds the event.
+        String parameter = """
+                {"in":"path","name":"petId","required":true,"schema":{"type":"string","enum":["%41"]}}
+                """;
+        String route = "/stores/main/pets/%41";
+        for (boolean inherited : new boolean[]{true, false}) {
+            String path = inherited ? parameter : PATH_PARAMETERS;
+            String operation = inherited ? "" : parameter;
+            assertNull(validate(path, operation, null, Map.of("petId", "%41"), null, route, null));
+            assertNull(validate(path, operation, null, null, null, route, null));
+            assertEquals(SchemaValidator.VALIDATOR_SCHEMA,
+                    validate(path, operation, null, Map.of("petId", "A"), null, route, null).getCode());
+        }
+    }
+
+    @Test
+    void malformedUtf8KeepsTheEntireOriginalSegment() throws Exception {
+        for (String value : new String[]{"%FF", "%E2%82", "a%20b%C3%28", "%41-%FF", "%41-%GG"}) {
+            String parameter = """
+                    {"in":"path","name":"petId","required":true,"schema":{"type":"string","enum":["%s"]}}
+                    """.formatted(value);
+            String route = "/stores/main/pets/" + value;
+            assertNull(validate(parameter, "", null, Map.of("petId", value), null, route), value);
+            assertNull(validate(parameter, "", null, null, null, route), value);
+        }
     }
 
     @Test

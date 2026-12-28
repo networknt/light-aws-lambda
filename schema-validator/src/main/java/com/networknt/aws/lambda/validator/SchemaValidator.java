@@ -81,7 +81,8 @@ public class SchemaValidator {
      */
     public SchemaValidator(final OpenApi3 api) {
         OpenApi3Impl model = (OpenApi3Impl) api;
-        this.openApi30 = api == null || (api.getOpenApi() != null && api.getOpenApi().startsWith("3.0."));
+        String version = api == null ? null : api.getOpenApi();
+        this.openApi30 = api == null || "3.0".equals(version) || (version != null && version.startsWith("3.0."));
         JsonNode components = model == null ? null : Overlay.toJson(model).get(COMPONENTS_FIELD);
         this.jsonNode = components == null ? null : components.deepCopy();
         JsonNode source = model == null ? null : Overlay.getParsedJson(model);

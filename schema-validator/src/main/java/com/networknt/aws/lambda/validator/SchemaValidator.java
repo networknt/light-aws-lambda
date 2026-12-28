@@ -37,9 +37,11 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 import static java.util.Objects.requireNonNull;
@@ -239,13 +241,32 @@ public class SchemaValidator {
         if (input == Input.QUERY) requireSerializedArray(object);
     }
 
-    // Loose typing accepts arbitrary text as an array without checking items. Query
-    // arrays have already been deserialized, so text must match a non-array type.
-    private static void requireSerializedArray(ObjectNode schema) {
+    // Loose typing lets a string match an array without checking its items.
+    // Guard only array alternatives competing with a scalar. Other arrays can
+    // still arrive as text, e.g. in a compact form object or a nested list.
+    private void requireSerializedArray(ObjectNode schema) {
+        for (String keyword : List.of("anyOf", "oneOf")) {
+            if (!(schema.get(keyword) instanceof ArrayNode choices)) continue;
+            boolean mixed = false;
+            for (JsonNode choice : choices) {
+                if (hasShape(choice, true, new HashSet<>())) {
+                    mixed = true;
+                    break;
+                }
+            }
+            if (!mixed) continue;
+            for (int i = 0; i < choices.size(); i++) {
+                JsonNode choice = choices.get(i);
+                if (!hasShape(choice, false, new HashSet<>()) || hasShape(choice, true, new HashSet<>())) continue;
+                // Wrap references locally so other uses of the component stay unchanged.
+                ObjectNode guarded = schema.objectNode();
+                guarded.putArray("allOf").add(choice);
+                guarded.putObject("not").put("type", "string");
+                choices.set(i, guarded);
+            }
+        }
         JsonNode type = schema.path("type");
-        if (type.isString() && "array".equals(type.asText())) {
-            schema.withArray("allOf").addObject().putObject("not").put("type", "string");
-        } else if (type.isArray()) {
+        if (type.isArray() && hasScalarType(schema)) {
             List<String> alternatives = new ArrayList<>();
             type.forEach(item -> alternatives.add(item.asText()));
             if (!alternatives.remove("array") || alternatives.contains("string")) return;
@@ -253,6 +274,41 @@ public class SchemaValidator {
             choices.addObject().putObject("not").put("type", "string");
             alternatives.forEach(name -> choices.addObject().put("type", name));
         }
+    }
+
+    private boolean hasShape(JsonNode schema, boolean scalar, Set<String> visited) {
+        if (scalar ? hasScalarType(schema) : hasType(schema, "array") || schema.has("items")) return true;
+        String ref = schema.path("$ref").asText("");
+        if (jsonNode != null && ref.startsWith("#/components/schemas/") && visited.add(ref)
+                && hasShape(jsonNode.at(ref.substring("#/components".length())), scalar, visited)) return true;
+        for (String keyword : List.of("allOf", "anyOf", "oneOf")) {
+            for (JsonNode child : schema.path(keyword)) {
+                if (hasShape(child, scalar, visited)) return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasType(JsonNode schema, String name) {
+        JsonNode type = schema.path("type");
+        if (!type.isArray()) return name.equals(type.asText(""));
+        for (JsonNode item : type) if (name.equals(item.asText(""))) return true;
+        return false;
+    }
+
+    static boolean hasScalarType(JsonNode schema) {
+        if (schema == null) return false;
+        if (schema.has("type")) {
+            return hasType(schema, "string") || hasType(schema, "integer")
+                    || hasType(schema, "number") || hasType(schema, "boolean");
+        }
+        if (isScalar(schema.path("const"))) return true;
+        for (JsonNode value : schema.path("enum")) if (isScalar(value)) return true;
+        return false;
+    }
+
+    private static boolean isScalar(JsonNode value) {
+        return value.isString() || value.isNumber() || value.isBoolean();
     }
 
     // Parameter values arrive as text. The library coerces enum comparisons in loose

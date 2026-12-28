@@ -343,6 +343,7 @@ public class RequestValidator {
             } else {
                 array |= source != null && source.has("items");
                 object |= schema.hasProperties();
+                scalar |= SchemaValidator.hasScalarType(source);
             }
             schema.getAllOfSchemas().forEach(this::include);
             schema.getAnyOfSchemas().forEach(this::include);
@@ -404,6 +405,11 @@ public class RequestValidator {
                                           boolean deep, OpenApiOperation operation, ParameterShape shape) {
         var object = Config.getInstance().getMapper().createObjectNode();
         List<IndexedArray> arrays = new ArrayList<>();
+        record Field(String[] path, boolean[] indices, int anonymous, String group, ParameterShape shape,
+                     boolean brackets, List<String> values) {}
+        List<Field> fields = new ArrayList<>();
+        Map<String, Integer> rowCounts = new HashMap<>();
+        boolean indexedRoot = false;
         String prefix = parameter.getName() + "[";
         for (var entry : query.entrySet()) {
             String key = entry.getKey();
@@ -423,6 +429,7 @@ public class RequestValidator {
             int anonymous = -1;
             for (int i = 0; i < names.length; i++) {
                 if (deep && property.array && names[i].matches("[0-9]*")) {
+                    if (names[i].length() > 1 && names[i].startsWith("0")) return invalidQuery(parameter);
                     indices[i] = true;
                     if (names[i].isEmpty()) {
                         if (anonymous >= 0) return invalidQuery(parameter);
@@ -436,37 +443,53 @@ public class RequestValidator {
             }
             if (!deep && property.branches.isEmpty()) continue;
 
+            String group = anonymous < 0 ? null : key.substring(0, key.indexOf("[]") + 2);
             List<String> values = entry.getValue();
-            // Zip f[a][][b] and f[a][][c] by occurrence within each key.
-            int rows = anonymous < 0 ? 1 : values.size();
+            if (group != null && !property.array) rowCounts.merge(group, values.size(), Math::max);
+            fields.add(new Field(names, indices, anonymous, group, property, brackets, values));
+        }
+
+        // Scalar siblings establish the row count independent of key order.
+        // Keep a list together unless there is one value per anonymous row.
+        for (Field input : fields) {
+            String[] names = input.path();
+            int anonymous = input.anonymous();
+            List<String> values = input.values();
+            ParameterShape property = input.shape();
+            boolean zip = anonymous >= 0 && (!property.array || rowCounts.getOrDefault(input.group(), 1) == values.size());
+            int rows = zip ? values.size() : 1;
             for (int row = 0; row < rows; row++) {
                 List<String> items = values;
                 if (anonymous >= 0) {
                     names[anonymous] = Integer.toString(row);
-                    items = values.subList(row, row + 1);
+                    if (zip) items = values.subList(row, row + 1);
                 }
-                boolean list = brackets || items.size() > 1;
+                boolean list = input.brackets() || items.size() > 1;
                 if (list && property.scalar && !property.array) return invalidQuery(parameter);
                 String text = singleValue(items, parameter);
                 JsonNode field = text == null ? null : new StringNode(text);
                 if (list || (property.array && (!property.scalar || !matchesScalar(property, field, parameter)))) {
                     field = readArray(items, parameter, true, "form");
                 }
-                if (field != null && !putField(object, names, indices, field, arrays)) return invalidQuery(parameter);
+                if (field == null) continue;
+                if (!object.isEmpty() && indexedRoot != input.indices()[0]) return invalidQuery(parameter);
+                indexedRoot = input.indices()[0];
+                if (!putField(object, names, input.indices(), field, arrays)) return invalidQuery(parameter);
             }
         }
         // Nested arrays must be completed before the arrays containing them.
         for (int i = arrays.size() - 1; i >= 0; i--) {
-            if (!arrays.get(i).finish()) return invalidQuery(parameter);
+            arrays.get(i).finish();
         }
-        return object.isEmpty() ? missingQuery(parameter, operation) : validateParameterValue(object, parameter);
+        if (object.isEmpty()) return missingQuery(parameter, operation);
+        return validateParameterValue(indexedRoot ? compactRows(object) : object, parameter);
     }
 
     private boolean matchesScalar(ParameterShape property, JsonNode field, Parameter parameter) {
         if (field == null) return false;
         for (Schema branch : property.branches) {
             JsonNode schema = SchemaValidator.validationSchema((SchemaImpl) branch);
-            if (schema != null && schema.has("type")
+            if (SchemaValidator.hasScalarType(schema)
                     && schemaValidator.validateQuery(field, schema, parameter.getName()) == null) return true;
         }
         return false;
@@ -492,19 +515,20 @@ public class RequestValidator {
         return true;
     }
 
-    // Stage rows by key so request order is irrelevant and a large index never
-    // controls allocation. Only contiguous canonical indexes starting at zero fit.
     private record IndexedArray(ObjectNode parent, String key, ObjectNode rows) {
-        boolean finish() {
-            var array = Config.getInstance().getMapper().createArrayNode();
-            for (int i = 0; i < rows.size(); i++) {
-                JsonNode item = rows.get(Integer.toString(i));
-                if (item == null) return false;
-                array.add(item);
-            }
-            parent.set(key, array);
-            return true;
+        void finish() {
+            parent.set(key, compactRows(rows));
         }
+    }
+
+    // Sort canonical decimal keys numerically without parsing or allocating
+    // up to a user-supplied index. Missing or filtered rows leave no holes.
+    private static JsonNode compactRows(ObjectNode rows) {
+        var array = Config.getInstance().getMapper().createArrayNode();
+        rows.properties().stream().map(Map.Entry::getKey)
+                .sorted(Comparator.comparingInt(String::length).thenComparing(Comparator.naturalOrder()))
+                .forEach(key -> array.add(rows.get(key)));
+        return array;
     }
 
     private static Status invalidQuery(Parameter parameter) {

@@ -13,6 +13,7 @@ import java.nio.file.Path;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 
 class ParameterInheritanceTest {
@@ -122,5 +123,28 @@ class ParameterInheritanceTest {
         }
         assertEquals(SchemaValidator.VALIDATOR_SCHEMA,
                 validate(parameter, "", null, null, null, "/stores/main/pets/a+b+c").getCode());
+    }
+
+    @Test
+    void brokenSchemaReferenceFailsValidation() throws Exception {
+        assertInvalidSchema("""
+                {"$ref":"#/components/schemas/Unknown"}
+                """);
+    }
+
+    @Test
+    void nonEmptySchemaWithOnlyDroppedKeywordsFailsValidation() throws Exception {
+        assertInvalidSchema("""
+                {"const":"east"}
+                """);
+    }
+
+    private void assertInvalidSchema(String schema) throws Exception {
+        String parameters = PATH_PARAMETERS + """
+                ,{"in":"query","name":"tenant","schema":%s}
+                """.formatted(schema);
+        Status status = validate(parameters, "", Map.of("tenant", "west"), Map.of("petId", "cat"));
+        assertNotNull(status, schema);
+        assertEquals(SchemaValidator.VALIDATOR_SCHEMA_INVALID_JSON, status.getCode());
     }
 }

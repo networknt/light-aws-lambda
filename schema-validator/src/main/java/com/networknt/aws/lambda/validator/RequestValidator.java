@@ -406,7 +406,11 @@ public class RequestValidator {
         var object = Config.getInstance().getMapper().createObjectNode();
         List<IndexedArray> arrays = new ArrayList<>();
         record Field(String[] path, boolean[] indices, int anonymous, String group, ParameterShape shape,
-                     boolean brackets, List<String> values) {}
+                     boolean brackets, List<String> values) {
+            boolean isList() {
+                return brackets || shape.array;
+            }
+        }
         List<Field> fields = new ArrayList<>();
         Map<String, Integer> rowCounts = new HashMap<>();
         boolean indexedRoot = false;
@@ -445,8 +449,9 @@ public class RequestValidator {
 
             String group = anonymous < 0 ? null : key.substring(0, key.indexOf("[]") + 2);
             List<String> values = entry.getValue();
-            if (group != null && !property.array) rowCounts.merge(group, values.size(), Math::max);
-            fields.add(new Field(names, indices, anonymous, group, property, brackets, values));
+            Field field = new Field(names, indices, anonymous, group, property, brackets, values);
+            if (group != null && !field.isList()) rowCounts.merge(group, values.size(), Math::max);
+            fields.add(field);
         }
 
         // Scalar siblings establish the row count independent of key order.
@@ -456,7 +461,7 @@ public class RequestValidator {
             int anonymous = input.anonymous();
             List<String> values = input.values();
             ParameterShape property = input.shape();
-            boolean zip = anonymous >= 0 && (!property.array || rowCounts.getOrDefault(input.group(), 1) == values.size());
+            boolean zip = anonymous >= 0 && (!input.isList() || rowCounts.getOrDefault(input.group(), 1) == values.size());
             int rows = zip ? values.size() : 1;
             for (int row = 0; row < rows; row++) {
                 List<String> items = values;

@@ -36,6 +36,17 @@ public class LambdaSchemaValidatorTest {
     }
 
     @Test
+    public void unsupportedRequestMediaTypeReturns415() {
+        requestEvent.setPath("/pets");
+        requestEvent.setHttpMethod("POST");
+        requestEvent.setHeaders(java.util.Map.of("Content-Type", "text/plain"));
+        requestEvent.setBody("{}");
+        APIGatewayProxyResponseEvent response = validator.validateRequest(requestEvent);
+        Assertions.assertNotNull(response);
+        Assertions.assertEquals(415, response.getStatusCode());
+    }
+
+    @Test
     public void testInvalidBody() {
         String req = "{\"name\":\"Cat\", \"tag\":\"new tag\"}";
         requestEvent.setPath("pets");

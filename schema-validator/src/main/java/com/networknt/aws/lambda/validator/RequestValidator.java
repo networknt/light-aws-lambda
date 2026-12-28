@@ -278,7 +278,11 @@ public class RequestValidator {
         // an object interpretation when the specification permits both.
         if (shape.scalar && shape.object && !shape.array && !values.isEmpty()) {
             if (values.size() > 1) return invalidQuery(parameter);
-            if (singleValue(values, parameter) != null) return null;
+            String text = singleValue(values, parameter);
+            if (text != null) {
+                Status status = validateParameterValue(text, parameter);
+                if (status == null || explode || "deepObject".equals(style)) return status;
+            }
         }
         if ("deepObject".equals(style) || (shape.object && explode && !shape.array)) {
             boolean deep = "deepObject".equals(style);
@@ -353,6 +357,15 @@ public class RequestValidator {
             }
         }
 
+        ParameterShape items() {
+            ParameterShape result = new ParameterShape(null);
+            for (Schema branch : branches) {
+                JsonNode source = Overlay.getParsedJson((SchemaImpl) branch);
+                if (source != null && source.has("items")) result.include(branch.getItemsSchema());
+            }
+            return result;
+        }
+
         boolean hasProperties() {
             return branches.stream().anyMatch(Schema::hasProperties);
         }
@@ -390,6 +403,7 @@ public class RequestValidator {
     private Status validateExplodedObject(Map<String, List<String>> query, Parameter parameter,
                                           boolean deep, OpenApiOperation operation, ParameterShape shape) {
         var object = Config.getInstance().getMapper().createObjectNode();
+        List<IndexedArray> arrays = new ArrayList<>();
         String prefix = parameter.getName() + "[";
         for (var entry : query.entrySet()) {
             String key = entry.getKey();
@@ -405,38 +419,92 @@ public class RequestValidator {
                 names = new String[]{key};
             }
             ParameterShape property = shape;
-            for (String name : names) {
-                // Indexed arrays are not defined by deepObject. Skip this parameter
-                // instead of interpreting indices as object property names.
-                if (deep && property.array && name.matches("[0-9]+")) return null;
-                property = property.property(name, deep);
+            boolean[] indices = new boolean[names.length];
+            int anonymous = -1;
+            for (int i = 0; i < names.length; i++) {
+                if (deep && property.array && names[i].matches("[0-9]*")) {
+                    indices[i] = true;
+                    if (names[i].isEmpty()) {
+                        if (anonymous >= 0) return invalidQuery(parameter);
+                        anonymous = i;
+                    }
+                    property = property.items();
+                } else {
+                    if (property.array && !property.object) return invalidQuery(parameter);
+                    property = property.property(names[i], deep);
+                }
             }
             if (!deep && property.branches.isEmpty()) continue;
 
             List<String> values = entry.getValue();
-            boolean list = brackets || values.size() > 1;
-            if (list && property.scalar && !property.array) return invalidQuery(parameter);
-            JsonNode field;
-            if (list || (property.array && !property.scalar)) {
-                field = readArray(values, parameter, true, "form");
-            } else {
-                String text = singleValue(values, parameter);
-                field = text == null ? null : new TextNode(text);
+            // Zip f[a][][b] and f[a][][c] by occurrence within each key.
+            int rows = anonymous < 0 ? 1 : values.size();
+            for (int row = 0; row < rows; row++) {
+                List<String> items = values;
+                if (anonymous >= 0) {
+                    names[anonymous] = Integer.toString(row);
+                    items = values.subList(row, row + 1);
+                }
+                boolean list = brackets || items.size() > 1;
+                if (list && property.scalar && !property.array) return invalidQuery(parameter);
+                String text = singleValue(items, parameter);
+                JsonNode field = text == null ? null : new TextNode(text);
+                if (list || (property.array && (!property.scalar || !matchesScalar(property, field, parameter)))) {
+                    field = readArray(items, parameter, true, "form");
+                }
+                if (field != null && !putField(object, names, indices, field, arrays)) return invalidQuery(parameter);
             }
-            if (field == null) continue;
-            // Reject collisions such as f[a]=1 and f[a][b]=2 in either order.
-            ObjectNode parent = object;
-            for (int i = 0; i < names.length - 1; i++) {
-                JsonNode existing = parent.get(names[i]);
-                if (existing == null) parent = parent.putObject(names[i]);
-                else if (existing instanceof ObjectNode nested) parent = nested;
-                else return invalidQuery(parameter);
-            }
-            String leaf = names[names.length - 1];
-            if (parent.has(leaf)) return invalidQuery(parameter);
-            parent.set(leaf, field);
+        }
+        // Nested arrays must be completed before the arrays containing them.
+        for (int i = arrays.size() - 1; i >= 0; i--) {
+            if (!arrays.get(i).finish()) return invalidQuery(parameter);
         }
         return object.isEmpty() ? missingQuery(parameter, operation) : validateParameterValue(object, parameter);
+    }
+
+    private boolean matchesScalar(ParameterShape property, JsonNode field, Parameter parameter) {
+        if (field == null) return false;
+        for (Schema branch : property.branches) {
+            JsonNode schema = SchemaValidator.validationSchema((SchemaImpl) branch);
+            if (schema != null && schema.has("type")
+                    && schemaValidator.validateQuery(field, schema, parameter.getName()) == null) return true;
+        }
+        return false;
+    }
+
+    private static boolean putField(ObjectNode parent, String[] names, boolean[] indices, JsonNode field,
+                                    List<IndexedArray> arrays) {
+        for (int i = 0; i < names.length - 1; i++) {
+            JsonNode existing = parent.get(names[i]);
+            if (existing == null) {
+                ObjectNode child = parent.putObject(names[i]);
+                if (indices[i + 1]) arrays.add(new IndexedArray(parent, names[i], child));
+                parent = child;
+            } else if (existing instanceof ObjectNode nested) {
+                parent = nested;
+            } else {
+                return false;
+            }
+        }
+        String leaf = names[names.length - 1];
+        if (parent.has(leaf)) return false;
+        parent.set(leaf, field);
+        return true;
+    }
+
+    // Stage rows by key so request order is irrelevant and a large index never
+    // controls allocation. Only contiguous canonical indexes starting at zero fit.
+    private record IndexedArray(ObjectNode parent, String key, ObjectNode rows) {
+        boolean finish() {
+            var array = Config.getInstance().getMapper().createArrayNode();
+            for (int i = 0; i < rows.size(); i++) {
+                JsonNode item = rows.get(Integer.toString(i));
+                if (item == null) return false;
+                array.add(item);
+            }
+            parent.set(key, array);
+            return true;
+        }
     }
 
     private static Status invalidQuery(Parameter parameter) {
@@ -570,7 +638,9 @@ public class RequestValidator {
             LOG.error("Unable to load schema for {} parameter {}", parameter.getIn(), parameter.getName());
             return new Status(SchemaValidator.VALIDATOR_SCHEMA_INVALID_JSON, "Unable to load parameter schema");
         }
-        return schemaValidator.validate(value, schema, parameter.getName());
+        return ParameterType.is(parameter.getIn(), ParameterType.QUERY)
+                ? schemaValidator.validateQuery(value, schema, parameter.getName())
+                : schemaValidator.validate(value, schema, parameter.getName());
     }
 
     private ValidationResult validateDeserializedValues(final APIGatewayProxyRequestEvent requestEvent, final Collection<Parameter> parameters, final ParameterType type) {

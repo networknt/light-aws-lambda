@@ -8,7 +8,8 @@ import java.util.Map;
 public enum ParameterType {
 	PATH,
 	QUERY,
-	HEADER;
+	HEADER,
+	COOKIE;
 
 	private static final Map<String, ParameterType> lookup = new HashMap<>();
 
@@ -19,7 +20,7 @@ public enum ParameterType {
 	}
 
 	public static ParameterType of(String typeStr) {
-		return lookup.get(StringUtils.trimToEmpty(typeStr).toUpperCase());
+		return lookup.get(StringUtils.trimToEmpty(typeStr).toUpperCase(java.util.Locale.ROOT));
 	}
 
 	public static boolean is(String typeStr, ParameterType type) {

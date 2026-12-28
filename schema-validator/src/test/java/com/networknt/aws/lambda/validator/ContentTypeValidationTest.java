@@ -91,10 +91,10 @@ class ContentTypeValidationTest {
                 "application/xml":{"schema":{"type":"object"}}
                 """;
         for (String type : new String[]{"application/json", "Application/JSON"}) {
-            assertEquals(RequestValidator.CONTENT_TYPE_MISMATCH,
+            assertEquals("ERR11108",
                     validate(xml, Map.of("Content-Type", type), "{}").getCode(), type);
         }
-        assertEquals(RequestValidator.CONTENT_TYPE_MISMATCH, validate(xml, Map.of(), "{}").getCode());
+        assertEquals("ERR11108", validate(xml, Map.of(), "{}").getCode());
     }
 
     @Test
@@ -134,7 +134,7 @@ class ContentTypeValidationTest {
         String content = """
                 "text/*":{"schema":{"type":"object"}}
                 """;
-        assertEquals(RequestValidator.CONTENT_TYPE_MISMATCH,
+        assertEquals("ERR11108",
                 validate(content, Map.of("Content-Type", "application/json"), "{}").getCode());
     }
 }

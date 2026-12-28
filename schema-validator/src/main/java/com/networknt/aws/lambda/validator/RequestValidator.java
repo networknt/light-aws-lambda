@@ -9,6 +9,7 @@ import com.networknt.jsonoverlay.Overlay;
 import com.networknt.oas.model.MediaType;
 import com.networknt.oas.model.Parameter;
 import com.networknt.oas.model.RequestBody;
+import com.networknt.oas.model.impl.MediaTypeImpl;
 import com.networknt.oas.model.impl.ParameterImpl;
 import com.networknt.oas.model.impl.RequestBodyImpl;
 import com.networknt.oas.model.impl.SchemaImpl;
@@ -105,8 +106,14 @@ public class RequestValidator {
         if (value == null || value.isMissingNode()) {
             return new Status(CONTENT_TYPE_MISMATCH, JSON_MEDIA_TYPE);
         }
-        return schemaValidator.validate(value, Overlay.toJson((SchemaImpl) media.getSchema()),
-                false, validatorConfig.isHandleNullableField());
+        JsonNode schema = SchemaValidator.bodySchema((SchemaImpl) media.getSchema());
+        if (schema == null || schema.isMissingNode()) {
+            JsonNode source = Overlay.getParsedJson((MediaTypeImpl) media);
+            if (source != null && source.isObject() && !source.has("schema")) return null;
+            LOG.error("Unable to load request body schema for {}", operation.getPathString().original());
+            return new Status(SchemaValidator.VALIDATOR_SCHEMA_INVALID_JSON, "Unable to load request body schema");
+        }
+        return schemaValidator.validate(value, schema, false, validatorConfig.isHandleNullableField());
     }
 
     private static String requestMediaType(APIGatewayProxyRequestEvent event) {

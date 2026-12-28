@@ -37,6 +37,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
+import java.util.EnumSet;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -241,27 +242,40 @@ public class SchemaValidator {
         if (input == Input.QUERY) requireSerializedArray(object);
     }
 
-    // Loose typing lets a string match an array without checking its items.
-    // Guard only array alternatives competing with a scalar. Other arrays can
-    // still arrive as text, e.g. in a compact form object or a nested list.
+    // Loose typing can match text or maps to an array without validating its
+    // items. Guard only competing alternatives, leaving shared components alone.
     private void requireSerializedArray(ObjectNode schema) {
-        for (String keyword : List.of("anyOf", "oneOf")) {
-            if (!(schema.get(keyword) instanceof ArrayNode choices)) continue;
-            boolean mixed = false;
-            for (JsonNode choice : choices) {
-                if (hasShape(choice, true, new HashSet<>())) {
-                    mixed = true;
-                    break;
+        // In loose mode minItems and maxItems count a map as a single item.
+        // Apply these bounds only outside the object alternative.
+        if (schema.has("minItems") || schema.has("maxItems")) {
+            Set<Shape> shapes = queryShapes(schema);
+            if (shapes.contains(Shape.ARRAY) && shapes.contains(Shape.OBJECT)) {
+                var alternatives = schema.withArray("allOf").addObject().putArray("anyOf");
+                alternatives.addObject().put("type", "object");
+                ObjectNode bounds = alternatives.addObject();
+                for (String key : List.of("minItems", "maxItems")) {
+                    if (schema.has(key)) bounds.set(key, schema.remove(key));
                 }
             }
-            if (!mixed) continue;
+        }
+        for (String keyword : List.of("anyOf", "oneOf")) {
+            if (!(schema.get(keyword) instanceof ArrayNode choices)) continue;
+            List<Set<Shape>> branches = new ArrayList<>();
+            Set<Shape> all = EnumSet.noneOf(Shape.class);
+            for (JsonNode choice : choices) {
+                Set<Shape> shapes = queryShapes(choice);
+                branches.add(shapes);
+                all.addAll(shapes);
+            }
+            if (!all.contains(Shape.ARRAY) || all.size() == 1) continue;
             for (int i = 0; i < choices.size(); i++) {
-                JsonNode choice = choices.get(i);
-                if (!hasShape(choice, false, new HashSet<>()) || hasShape(choice, true, new HashSet<>())) continue;
-                // Wrap references locally so other uses of the component stay unchanged.
+                Set<Shape> shapes = branches.get(i);
+                if (!shapes.contains(Shape.ARRAY) || shapes.containsAll(all)) continue;
                 ObjectNode guarded = schema.objectNode();
-                guarded.putArray("allOf").add(choice);
-                guarded.putObject("not").put("type", "string");
+                guarded.putArray("allOf").add(choices.get(i));
+                var excluded = guarded.putObject("not").putArray("type");
+                if (all.contains(Shape.SCALAR) && !shapes.contains(Shape.SCALAR)) excluded.add("string");
+                if (all.contains(Shape.OBJECT) && !shapes.contains(Shape.OBJECT)) excluded.add("object");
                 choices.set(i, guarded);
             }
         }
@@ -276,17 +290,34 @@ public class SchemaValidator {
         }
     }
 
-    private boolean hasShape(JsonNode schema, boolean scalar, Set<String> visited) {
-        if (scalar ? hasScalarType(schema) : hasType(schema, "array") || schema.has("items")) return true;
+    private enum Shape { SCALAR, ARRAY, OBJECT }
+
+    boolean isMixedScalarArray(JsonNode schema) {
+        Set<Shape> shapes = queryShapes(schema);
+        return shapes.contains(Shape.SCALAR) && shapes.contains(Shape.ARRAY);
+    }
+
+    boolean acceptsQueryArray(JsonNode schema, JsonNode value, String name) {
+        return queryShapes(schema).contains(Shape.ARRAY) && validateQuery(value, schema, name) == null;
+    }
+
+    private Set<Shape> queryShapes(JsonNode schema) {
+        Set<Shape> shapes = EnumSet.noneOf(Shape.class);
+        collectShapes(schema, shapes, new HashSet<>());
+        return shapes;
+    }
+
+    private void collectShapes(JsonNode schema, Set<Shape> shapes, Set<String> visited) {
+        if (hasScalarType(schema)) shapes.add(Shape.SCALAR);
+        if (hasType(schema, "array") || schema.has("items")) shapes.add(Shape.ARRAY);
+        if (hasType(schema, "object") || schema.has("properties")) shapes.add(Shape.OBJECT);
         String ref = schema.path("$ref").asText("");
-        if (jsonNode != null && ref.startsWith("#/components/schemas/") && visited.add(ref)
-                && hasShape(jsonNode.at(ref.substring("#/components".length())), scalar, visited)) return true;
-        for (String keyword : List.of("allOf", "anyOf", "oneOf")) {
-            for (JsonNode child : schema.path(keyword)) {
-                if (hasShape(child, scalar, visited)) return true;
-            }
+        if (jsonNode != null && ref.startsWith("#/components/schemas/") && visited.add(ref)) {
+            collectShapes(jsonNode.at(ref.substring("#/components".length())), shapes, visited);
         }
-        return false;
+        for (String keyword : List.of("allOf", "anyOf", "oneOf")) {
+            for (JsonNode child : schema.path(keyword)) collectShapes(child, shapes, visited);
+        }
     }
 
     private static boolean hasType(JsonNode schema, String name) {

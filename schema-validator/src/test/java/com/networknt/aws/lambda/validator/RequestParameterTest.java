@@ -628,4 +628,96 @@ class RequestParameterTest {
         error("ERR11004", validate(parameter, "", event.withMultiValueQueryStringParameters(Map.of(
                 "f[a][][n]", List.of("bad"), "f[a][][z][]", List.of("1", "2")))));
     }
+
+    @Test
+    void compactObjectChoosesScalarOrOneItemList() throws Exception {
+        String parameter = """
+                {"in":"query","name":"f","explode":false,"schema":{"type":"object","properties":{
+                 "a":{"anyOf":[{"type":"integer"},{"type":"array","items":{"type":"string","pattern":"^a"}}]}}}}
+                """;
+        assertNull(validate(parameter, "", query("f", "a,abc")));
+        assertNull(validate("", parameter, query("f", "a,5")));
+        error("ERR11004", validate(parameter, "", query("f", "a,bad")));
+    }
+
+    @Test
+    void patternPropertiesChooseScalarOrOneItemList() throws Exception {
+        String parameter = """
+                {"in":"query","name":"f","style":"deepObject","schema":{"type":"object","additionalProperties":false,
+                 "patternProperties":{"^x":{"oneOf":[{"type":"integer"},
+                 {"type":"array","items":{"type":"string","pattern":"^a"}}]}}}}
+                """;
+        assertNull(validate("3.1.0", "", parameter, query("f[x1]", "abc")));
+        assertNull(validate("3.1.0", parameter, "", query("f[x1]", "5")));
+        error("ERR11004", validate("3.1.0", parameter, "", query("f[x1]", "bad")));
+        error("ERR11004", validate("3.1.0", parameter, "", query("f[y1]", "abc")));
+        error("ERR11004", validate("3.1.0", parameter, "", repeated("f[x1]", "abc", "bad")));
+    }
+
+    @Test
+    void numericKeysCanRepresentMapEntriesOrArrayItemsInEitherOrder() throws Exception {
+        for (String keyword : List.of("anyOf", "oneOf")) {
+            String parameter = """
+                    {"in":"query","name":"f","style":"deepObject","schema":{"type":"object","properties":{
+                     "a":{"%s":[{"type":"array","items":{"type":"integer"}},
+                     {"type":"object","additionalProperties":{"type":"string","pattern":"^a"}}]}}}}
+                    """.formatted(keyword);
+            assertNull(validate(parameter, "", query("f[a][5]", "abc")));
+            assertNull(validate("", parameter, query("f[a][5]", "1")));
+            error("ERR11004", validate(parameter, "", query("f[a][5]", "bad")));
+            for (String first : List.of("5", "x")) {
+                var keys = new java.util.LinkedHashMap<String, String>();
+                keys.put("f[a][" + first + "]", "abc");
+                keys.put("f[a][" + (first.equals("5") ? "x" : "5") + "]", "abc");
+                var event = new APIGatewayProxyRequestEvent().withQueryStringParameters(keys);
+                assertNull(validate("", parameter, event));
+                keys.put("f[a][x]", "bad");
+                error("ERR11004", validate(parameter, "", event.withQueryStringParameters(keys)));
+            }
+        }
+    }
+
+    @Test
+    void deepObjectRootBracketsValidateAllItemsAndPresence() throws Exception {
+        String parameter = """
+                {"in":"query","name":"f","required":true,"style":"deepObject","schema":{
+                 "type":"array","minItems":2,"items":{"type":"integer"}}}
+                """;
+        assertNull(validate(parameter, "", repeated("f[]", "1", "2")));
+        error("ERR11004", validate("", parameter, repeated("f[]", "1", "bad")));
+        error("ERR11004", validate(parameter, "", query("f[]", "1")));
+        error("ERR11000", validate(parameter, "", query("f[]", "")));
+        error("ERR11004", validate(parameter, "", new APIGatewayProxyRequestEvent()
+                .withQueryStringParameters(Map.of("f[]", "1", "f[0]", "2"))));
+    }
+
+    @Test
+    void numericKeysUseTheEntirePropertySchemaBeforeChoosingAnArray() throws Exception {
+        String parameter = """
+                {"in":"query","name":"f","style":"deepObject","schema":{"type":"object","properties":{
+                 "a":{"minItems":2,"anyOf":[{"$ref":"#/components/schemas/Ids"},
+                 {"type":"object","additionalProperties":{"enum":["1"]}}]}}}}
+                """;
+        assertNull(validate(parameter, "", query("f[a][7]", "1")));
+        error("ERR11004", validate(parameter, "", query("f[a][7]", "2")));
+        assertNull(validate("", parameter, new APIGatewayProxyRequestEvent()
+                .withQueryStringParameters(Map.of("f[a][0]", "2", "f[a][7]", "3"))));
+    }
+
+    @Test
+    void rootMapKeysStayIntactAndRootListsEnforceEmptyValueRules() throws Exception {
+        String parameter = """
+                {"in":"query","name":"f","style":"deepObject","schema":{"oneOf":[
+                 {"$ref":"#/components/schemas/Ids"},
+                 {"type":"object","required":["05"],"properties":{"05":{"enum":["abc"]}}}]}}
+                """;
+        assertNull(validate(parameter, "", query("f[05]", "abc")));
+        error("ERR11004", validate(parameter, "", query("f[05]", "bad")));
+        assertNull(validate(parameter, "", query("f[]", "2")));
+        String empty = """
+                {"in":"query","name":"f","style":"deepObject","allowEmptyValue":true,
+                 "required":true,"schema":{"type":"array","items":{"type":"integer"}}}
+                """;
+        assertNull(validate("", empty, query("f[]", "")));
+    }
 }

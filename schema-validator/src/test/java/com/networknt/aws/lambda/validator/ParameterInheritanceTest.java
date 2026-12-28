@@ -1,0 +1,84 @@
+package com.networknt.aws.lambda.validator;
+
+import com.amazonaws.services.lambda.runtime.events.APIGatewayProxyRequestEvent;
+import com.networknt.oas.OpenApiParser;
+import com.networknt.oas.model.OpenApi3;
+import com.networknt.openapi.ApiNormalisedPath;
+import com.networknt.openapi.OpenApiOperation;
+import com.networknt.openapi.ValidatorConfig;
+import com.networknt.status.Status;
+import org.junit.jupiter.api.Test;
+
+import java.nio.file.Path;
+import java.util.Map;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
+
+class ParameterInheritanceTest {
+    private static final String QUERY_PARAMETERS = """
+            {"in":"path","name":"id","required":true,"schema":{"type":"string"}},
+            {"in":"query","name":"tenant","required":true,"schema":{"type":"string","enum":["east"]}}
+            """;
+    private static final String PATH_PARAMETERS = """
+            {"in":"path","name":"id","required":true,"schema":{"type":"string","enum":["cat"]}}
+            """;
+
+    private static final String ROUTE = "/stores/{store}/pets/{id}";
+
+    private Status validate(String pathParameters, String operationParameters, Map<String, String> query,
+                            Map<String, String> pathValues) throws Exception {
+        var spec = (OpenApi3) new OpenApiParser().parse("""
+                {"openapi":"3.0.3","info":{"title":"inheritance","version":"1"},
+                 "paths":{"%s":{"parameters":[
+                 {"in":"path","name":"store","required":true,"schema":{"type":"string"}},%s],"get":{"parameters":[%s],
+                 "responses":{"200":{"description":"OK"}}}}}}
+                """.formatted(ROUTE, pathParameters, operationParameters), Path.of("parameters.json").toUri().toURL(), false);
+        var path = spec.getPath(ROUTE);
+        var operation = new OpenApiOperation(new ApiNormalisedPath(ROUTE, ""), path, "get", path.getOperation("get"));
+        var request = new APIGatewayProxyRequestEvent().withPath("/stores/main/pets/dog").withHttpMethod("GET")
+                .withQueryStringParameters(query).withPathParameters(pathValues);
+        return new RequestValidator(new SchemaValidator(spec), ValidatorConfig.load())
+                .validateRequest(new ApiNormalisedPath(request.getPath(), ""), request, operation);
+    }
+
+    @Test
+    void inheritedQueryChecksRequirementAndSchema() throws Exception {
+        assertEquals(RequestValidator.VALIDATOR_REQUEST_PARAMETER_QUERY_MISSING,
+                validate(QUERY_PARAMETERS, "", null, null).getCode());
+        assertEquals(SchemaValidator.VALIDATOR_SCHEMA,
+                validate(QUERY_PARAMETERS, "", Map.of("tenant", "west"), null).getCode());
+        assertNull(validate(QUERY_PARAMETERS, "", Map.of("tenant", "east"), null));
+    }
+
+    @Test
+    void operationReplacesQueryRequirementAndSchema() throws Exception {
+        String override = """
+                {"in":"query","name":"tenant","required":false,"schema":{"type":"string","enum":["west"]}}
+                """;
+        assertNull(validate(QUERY_PARAMETERS, override, null, null));
+        assertNull(validate(QUERY_PARAMETERS, override, Map.of("tenant", "west"), null));
+        assertEquals(SchemaValidator.VALIDATOR_SCHEMA,
+                validate(QUERY_PARAMETERS, override, Map.of("tenant", "east"), null).getCode());
+    }
+
+    @Test
+    void queryNamesAreCaseSensitiveAndScopedToTheirLocation() throws Exception {
+        String others = """
+                {"in":"query","name":"Tenant","schema":{"type":"string"}},
+                {"in":"header","name":"tenant","schema":{"type":"string"}}
+                """;
+        assertEquals(RequestValidator.VALIDATOR_REQUEST_PARAMETER_QUERY_MISSING,
+                validate(QUERY_PARAMETERS, others, null, null).getCode());
+    }
+
+    @Test
+    void inheritedPathSchemaChecksGatewayValuesAndRouteFallback() throws Exception {
+        assertEquals(SchemaValidator.VALIDATOR_SCHEMA, validate(PATH_PARAMETERS, "", null, Map.of("id", "dog")).getCode());
+        assertEquals(SchemaValidator.VALIDATOR_SCHEMA, validate(PATH_PARAMETERS, "", null, null).getCode());
+        String override = """
+                {"in":"path","name":"id","required":true,"schema":{"type":"string","enum":["dog"]}}
+                """;
+        assertNull(validate(PATH_PARAMETERS, override, null, null));
+    }
+}

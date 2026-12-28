@@ -28,6 +28,7 @@ import java.util.*;
  */
 public class LambdaSchemaValidator {
     static final Logger logger = LoggerFactory.getLogger(LambdaSchemaValidator.class);
+    private static final String STATUS_INVALID_REQUEST_PATH = "ERR10007";
     private static final String STATUS_METHOD_NOT_ALLOWED = "ERR10008";
 
     static final String CONTENT_TYPE = "application/json";
@@ -66,7 +67,9 @@ public class LambdaSchemaValidator {
         if(logger.isTraceEnabled()) logger.trace("validateRequest starts");
         String reqPath = requestEvent.getPath();
         // if request path is in the skipPathPrefixes in the config, call the next handler directly to skip the validation.
-        if(config.getSkipPathPrefixes() != null && config.getSkipPathPrefixes().stream().anyMatch(s -> reqPath.startsWith(s))) {
+        if (config.getSkipPathPrefixes() != null && config.getSkipPathPrefixes().stream()
+                .anyMatch(prefix -> prefix != null && !prefix.isEmpty()
+                        && (reqPath.equals(prefix) || reqPath.startsWith(prefix.endsWith("/") ? prefix : prefix + "/")))) {
             if (logger.isDebugEnabled()) {
                 logger.debug("validateRequest ends with skipped path {}", reqPath);
             }
@@ -78,6 +81,10 @@ public class LambdaSchemaValidator {
         }
         final Optional<NormalisedPath> maybeApiPath = helper.findMatchingApiPath(requestPath);
 
+        if (maybeApiPath.isEmpty()) {
+            Status status = new Status(STATUS_INVALID_REQUEST_PATH, reqPath);
+            return createErrorResponse(status.getStatusCode(), status.getCode(), status.getDescription());
+        }
         final NormalisedPath openApiPathString = maybeApiPath.get();
         final Path path = helper.openApi3.getPath(openApiPathString.original());
 
@@ -99,14 +106,16 @@ public class LambdaSchemaValidator {
     }
 
     private APIGatewayProxyResponseEvent createErrorResponse(int statusCode, String errorCode, String errorMessage) {
-        Map<String, String> headers = new HashMap<>();
-        headers.put("Content-Type", "application/json");
-        String body = "{\"statusCode\":" + statusCode + ",\"code\":\"" + errorCode + ",\"description\":\"" + errorMessage + "\"}";
+        String body = Config.getInstance().getMapper().createObjectNode()
+                .put("statusCode", statusCode)
+                .put("code", errorCode)
+                .put("description", errorMessage)
+                .toString();
         if (logger.isDebugEnabled()) {
             logger.debug("error info:" + body);
         }
         return new APIGatewayProxyResponseEvent()
-                .withHeaders(headers)
+                .withHeaders(new HashMap<>(Map.of("Content-Type", CONTENT_TYPE)))
                 .withStatusCode(statusCode)
                 .withBody(body);
     }

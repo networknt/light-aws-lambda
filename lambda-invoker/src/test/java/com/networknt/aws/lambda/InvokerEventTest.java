@@ -10,7 +10,6 @@ import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
 
 class InvokerEventTest {
     @Test
@@ -56,10 +55,14 @@ class InvokerEventTest {
     void removesOnlyTheAppendedCopyEvenWhenAQueryValueEqualsThePathValue() {
         var event = LambdaFunctionHandler.createRequestEvent(routedItems("5", "7"));
         assertEquals(List.of("5", "7"), event.getMultiValueQueryStringParameters().get("id"));
-        var pathOnly = LambdaFunctionHandler.createRequestEvent(routedItems());
-        assertEquals("7", pathOnly.getPathParameters().get("id"));
-        assertFalse(pathOnly.getQueryStringParameters().containsKey("id"));
-        assertFalse(pathOnly.getMultiValueQueryStringParameters().containsKey("id"));
+    }
+
+    @Test
+    void pathVariableStaysInTheQueryMapWhenTheClientSendsNoQueryValue() {
+        var event = LambdaFunctionHandler.createRequestEvent(routedItems());
+        assertEquals("7", event.getPathParameters().get("id"));
+        assertEquals("7", event.getQueryStringParameters().get("id"));
+        assertEquals(List.of("7"), event.getMultiValueQueryStringParameters().get("id"));
     }
 
     @Test

@@ -395,10 +395,11 @@ public class LambdaFunctionHandler implements LightHttpHandler {
         exchange.getQueryParameters().forEach((name, values) -> {
             List<String> query = List.copyOf(values);
             // Handler.start appends each matched path variable to both maps for compatibility.
-            // Remove only that last copy, leaving genuine repeats and the exchange untouched.
+            // Remove that last copy only when the client also sent the name in the query string.
+            // A lone copy stays, because functions may read path variables from the query map.
             String routeValue = match == null ? null : match.getParameters().get(name);
             Deque<String> path = exchange.getPathParameters().get(name);
-            if (routeValue != null && path != null && routeValue.equals(path.peekLast())
+            if (query.size() > 1 && routeValue != null && path != null && routeValue.equals(path.peekLast())
                     && routeValue.equals(values.peekLast())) {
                 query = query.subList(0, query.size() - 1);
             }

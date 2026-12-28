@@ -272,57 +272,99 @@ public class RequestValidator {
         String name = parameter.getName();
         String style = parameter.getStyle() == null ? "form" : parameter.getStyle();
         boolean explode = parameter.getExplode() == null ? "form".equals(style) : parameter.isExplode();
-        var schema = parameter.getSchema();
-        String type = parameterType(schema);
+        ParameterShape shape = new ParameterShape(parameter.getSchema());
         List<String> values = query.getOrDefault(name, List.of());
-        JsonNode value = null;
-        if ("deepObject".equals(style) || ("object".equals(type) && explode)) {
+        if ("deepObject".equals(style) || (shape.object && explode && !shape.array)) {
             boolean deep = "deepObject".equals(style);
             // Exploded form objects have no name prefix. Only declared keys can be attributed to them.
-            if (!deep && !schema.hasProperties()) return null;
-            return validateExplodedObject(query, parameter, deep, operation);
-        } else if ("array".equals(type)) {
-            value = readArray(values, parameter, explode, style);
-        } else {
-            if (values.size() > 1) return invalidQuery(parameter);
-            String text = singleValue(values, parameter);
-            if (text != null && "object".equals(type)) {
+            if (!deep && !shape.hasProperties()) return null;
+            return validateExplodedObject(query, parameter, deep, operation, shape);
+        }
+        if (shape.array) {
+            if (shape.scalar && values.size() == 1 && singleValue(values, parameter) != null
+                    && validateParameterValue(values.get(0), parameter) == null) return null;
+            JsonNode array = readArray(values, parameter, explode, style);
+            return array == null ? missingQuery(parameter, operation) : validateParameterValue(array, parameter);
+        }
+        if (shape.object) {
+            var object = Config.getInstance().getMapper().createObjectNode();
+            for (String text : values) {
+                if (text == null || (text.isEmpty() && !parameter.isAllowEmptyValue())) continue;
                 String[] parts = splitQueryValue(text, style);
-                if (parts.length % 2 != 0) {
-                    return new Status(SchemaValidator.VALIDATOR_SCHEMA, "Expected key/value pairs for " + name);
-                }
-                var object = Config.getInstance().getMapper().createObjectNode();
+                if (parts.length % 2 != 0) return invalidQuery(parameter);
                 for (int i = 0; i < parts.length; i += 2) {
                     if (object.has(parts[i])) return invalidQuery(parameter);
                     object.put(parts[i], parts[i + 1]);
                 }
-                value = object;
-            } else if (text != null) {
-                value = new TextNode(text);
+            }
+            return object.isEmpty() ? missingQuery(parameter, operation) : validateParameterValue(object, parameter);
+        }
+
+        if (shape.scalar && values.size() > 1) return invalidQuery(parameter);
+        // With no declared type, check every occurrence rather than silently picking one.
+        boolean present = false;
+        for (String text : values) {
+            if (text == null || (text.isEmpty() && !parameter.isAllowEmptyValue())) continue;
+            present = true;
+            Status status = validateParameterValue(text, parameter);
+            if (status != null) return status;
+        }
+        return present ? null : missingQuery(parameter, operation);
+    }
+
+    // Collect serialization hints only. The full schema still decides whether the value is valid.
+    private static final class ParameterShape {
+        private final Set<Schema> branches = Collections.newSetFromMap(new IdentityHashMap<>());
+        private boolean scalar;
+        private boolean array;
+        private boolean object;
+
+        ParameterShape(Schema schema) {
+            include(schema);
+        }
+
+        private void include(Schema schema) {
+            if (schema == null || !branches.add(schema)) return;
+            JsonNode source = Overlay.getParsedJson((SchemaImpl) schema);
+            if (schema.getType() != null) {
+                includeType(schema.getType());
+            } else if (source != null && source.path("type").isArray()) {
+                source.get("type").forEach(type -> includeType(type.asText()));
+            } else {
+                array |= source != null && source.has("items");
+                object |= schema.hasProperties();
+            }
+            schema.getAllOfSchemas().forEach(this::include);
+            schema.getAnyOfSchemas().forEach(this::include);
+            schema.getOneOfSchemas().forEach(this::include);
+        }
+
+        private void includeType(String type) {
+            switch (type) {
+                case "array" -> array = true;
+                case "object" -> object = true;
+                case "integer", "number", "string", "boolean" -> scalar = true;
             }
         }
-        if (value != null) return validateParameterValue(value, parameter);
-        return missingQuery(parameter, operation);
-    }
 
-    private static String parameterType(Schema schema) {
-        if (schema == null) return null;
-        if (schema.getType() != null) return schema.getType();
-        // Referenced allOf branches may cycle back to an already visited schema.
-        return parameterType(schema, Collections.newSetFromMap(new IdentityHashMap<>()));
-    }
-
-    private static String parameterType(Schema schema, Set<Schema> visited) {
-        if (schema == null || !visited.add(schema)) return null;
-        if (schema.getType() != null) return schema.getType();
-        JsonNode source = Overlay.getParsedJson((SchemaImpl) schema);
-        if (source != null && source.has("items")) return "array";
-        if (schema.hasProperties()) return "object";
-        for (Schema part : schema.getAllOfSchemas()) {
-            String type = parameterType(part, visited);
-            if (type != null) return type;
+        boolean hasProperties() {
+            return branches.stream().anyMatch(Schema::hasProperties);
         }
-        return null;
+
+        ParameterShape property(String name, boolean allowAdditional) {
+            ParameterShape result = new ParameterShape(null);
+            for (Schema branch : branches) {
+                if (branch.hasProperty(name)) {
+                    result.include(branch.getProperty(name));
+                } else if (allowAdditional) {
+                    JsonNode source = Overlay.getParsedJson((SchemaImpl) branch);
+                    if (source != null && source.path("additionalProperties").isObject()) {
+                        result.include(branch.getAdditionalPropertiesSchema());
+                    }
+                }
+            }
+            return result;
+        }
     }
 
     private static JsonNode readArray(List<String> values, Parameter parameter, boolean explode, String style) {
@@ -340,30 +382,33 @@ public class RequestValidator {
     }
 
     private Status validateExplodedObject(Map<String, List<String>> query, Parameter parameter,
-                                          boolean deep, OpenApiOperation operation) {
+                                          boolean deep, OpenApiOperation operation, ParameterShape shape) {
         var object = Config.getInstance().getMapper().createObjectNode();
         String prefix = parameter.getName() + "[";
         for (var entry : query.entrySet()) {
             String key = entry.getKey();
-            Schema property = parameter.getSchema();
             String[] names;
+            boolean brackets = deep && key.endsWith("[]");
             if (deep) {
                 if (!key.startsWith(prefix) || !key.endsWith("]")) continue;
+                if (brackets) key = key.substring(0, key.length() - 2);
+                if (!key.endsWith("]") || key.length() <= prefix.length()) return invalidQuery(parameter);
                 names = key.substring(prefix.length(), key.length() - 1).split("\\]\\[", -1);
                 if (names.length > MAX_DEEP_OBJECT_DEPTH) return invalidQuery(parameter);
             } else {
-                if (!property.hasProperty(key)) continue;
                 names = new String[]{key};
             }
-            for (String name : names) {
-                property = property != null && property.hasProperty(name) ? property.getProperty(name) : null;
-            }
+            ParameterShape property = shape;
+            for (String name : names) property = property.property(name, deep);
+            if (!deep && property.branches.isEmpty()) continue;
+
             List<String> values = entry.getValue();
+            boolean list = brackets || values.size() > 1;
+            if (list && property.scalar && !property.array) return invalidQuery(parameter);
             JsonNode field;
-            if ("array".equals(parameterType(property))) {
+            if (list || (property.array && !property.scalar)) {
                 field = readArray(values, parameter, true, "form");
             } else {
-                if (values.size() > 1) return invalidQuery(parameter);
                 String text = singleValue(values, parameter);
                 field = text == null ? null : new TextNode(text);
             }
@@ -415,8 +460,8 @@ public class RequestValidator {
             if (!ParameterType.is(parameter.getIn(), ParameterType.COOKIE)) continue;
             // The Cookie header parser only decodes scalar cookies. Complex form cookies
             // can spread one value across several names and must not be treated as strings.
-            String type = parameterType(parameter.getSchema());
-            if ("object".equals(type) || "array".equals(type)) continue;
+            ParameterShape shape = new ParameterShape(parameter.getSchema());
+            if (shape.object || shape.array) continue;
             if (cookies == null) cookies = readCookies(event);
             List<String> values = cookies.get(parameter.getName());
             if (values == null) {

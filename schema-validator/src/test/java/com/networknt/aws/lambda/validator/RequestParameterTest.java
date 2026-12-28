@@ -404,4 +404,49 @@ class RequestParameterTest {
         assertNull(validate(filter, "", repeated("ids", "1", "2")));
         error("ERR11004", validate(filter, "", repeated("ids", "bad", "2")));
     }
+
+    @Test
+    void mixedScalarAndObjectParametersAcceptNamedStringsAndStillRequirePresence() throws Exception {
+        for (String keyword : List.of("anyOf", "oneOf")) {
+            for (boolean explode : List.of(true, false)) {
+                String parameter = """
+                        {"in":"query","name":"f","required":true,"explode":%s,
+                         "schema":{"%s":[{"type":"string"},{"type":"object","properties":{"a":{"type":"integer"}}}]}}
+                        """.formatted(explode, keyword);
+                assertNull(validate(parameter, "", query("f", "abc")), parameter);
+                error("ERR11000", validate("", parameter, new APIGatewayProxyRequestEvent()));
+                if (explode) {
+                    assertNull(validate(parameter, "", query("a", "5")));
+                    error("ERR11004", validate(parameter, "", query("a", "bad")));
+                }
+            }
+        }
+    }
+
+    @Test
+    void indexedDeepObjectArraysDoNotBecomeNumericPropertyMaps() throws Exception {
+        String parameter = """
+                {"in":"query","name":"f","required":true,"style":"deepObject",
+                 "schema":{"type":"object","required":["a"],"properties":{
+                  "a":{"type":"array","minItems":2,"items":{"type":"integer"}}}}}
+                """;
+        var event = new APIGatewayProxyRequestEvent().withQueryStringParameters(Map.of("f[a][0]", "1", "f[a][1]", "2"));
+        assertNull(validate(parameter, "", event));
+        String other = """
+                {"in":"query","name":"n","required":true,"schema":{"type":"integer"}}
+                """;
+        error("ERR11000", validate(parameter, other, event));
+        error("ERR11004", validate(parameter, "", query("f[a][]", "1")));
+        error("ERR11004", validate(parameter, "", repeated("f[a]", "bad", "2")));
+        error("ERR11000", validate(parameter, "", query("other[a][0]", "1")));
+    }
+
+    @Test
+    void numericObjectPropertyNamesStillUseTheirSchema() throws Exception {
+        String parameter = """
+                {"in":"query","name":"f","style":"deepObject","schema":{"type":"object",
+                 "properties":{"a":{"type":"object","properties":{"0":{"type":"integer"}}}}}}
+                """;
+        error("ERR11004", validate(parameter, "", query("f[a][0]", "bad")));
+    }
 }

@@ -15,6 +15,7 @@ import io.undertow.server.HttpServerExchange;
 import io.undertow.util.HeaderMap;
 import io.undertow.util.Headers;
 import io.undertow.util.HttpString;
+import io.undertow.util.PathTemplateMatch;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import software.amazon.awssdk.auth.credentials.AwsCredentialsProvider;
@@ -358,7 +359,7 @@ public class LambdaFunctionHandler implements LightHttpHandler {
         String requestPath = exchange.getRequestPath();
         Map<String, String> headers = convertHeaders(exchange.getRequestHeaders());
         APIGatewayProxyRequestEvent requestEvent = new APIGatewayProxyRequestEvent();
-        convertQueryParameters(exchange.getQueryParameters(), requestEvent);
+        convertQueryParameters(exchange, requestEvent);
         Map<String, String> pathParameters = convertPathParameters(exchange.getPathParameters());
         String body = exchange.getAttachment(AttachmentConstants.REQUEST_BODY_STRING);
         if(logger.isTraceEnabled()) {
@@ -387,12 +388,23 @@ public class LambdaFunctionHandler implements LightHttpHandler {
         return headers;
     }
 
-    private static void convertQueryParameters(Map<String, Deque<String>> params, APIGatewayProxyRequestEvent event) {
+    private static void convertQueryParameters(HttpServerExchange exchange, APIGatewayProxyRequestEvent event) {
+        PathTemplateMatch match = exchange.getAttachment(PathTemplateMatch.ATTACHMENT_KEY);
         Map<String, String> first = new HashMap<>();
         Map<String, List<String>> all = new HashMap<>();
-        params.forEach((name, values) -> {
-            first.put(name, values.getFirst());
-            all.put(name, List.copyOf(values));
+        exchange.getQueryParameters().forEach((name, values) -> {
+            List<String> query = List.copyOf(values);
+            // Handler.start appends each matched path variable to both maps for compatibility.
+            // Remove only that last copy, leaving genuine repeats and the exchange untouched.
+            String routeValue = match == null ? null : match.getParameters().get(name);
+            Deque<String> path = exchange.getPathParameters().get(name);
+            if (routeValue != null && path != null && routeValue.equals(path.peekLast())
+                    && routeValue.equals(values.peekLast())) {
+                query = query.subList(0, query.size() - 1);
+            }
+            if (query.isEmpty()) return;
+            first.put(name, query.get(0));
+            all.put(name, query);
         });
         event.setQueryStringParameters(first);
         event.setMultiValueQueryStringParameters(all);

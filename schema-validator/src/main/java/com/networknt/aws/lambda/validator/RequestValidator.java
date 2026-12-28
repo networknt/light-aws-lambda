@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.TextNode;
 import com.networknt.config.Config;
 import com.networknt.jsonoverlay.Overlay;
+import com.networknt.oas.model.MediaType;
 import com.networknt.oas.model.Parameter;
 import com.networknt.oas.model.RequestBody;
 import com.networknt.oas.model.impl.RequestBodyImpl;
@@ -31,6 +32,7 @@ public class RequestValidator {
     static final String VALIDATOR_REQUEST_PARAMETER_HEADER_MISSING = "ERR11017";
     static final String VALIDATOR_REQUEST_PARAMETER_QUERY_MISSING = "ERR11000";
     static final String CONTENT_TYPE_MISMATCH = "ERR10015";
+    private static final String JSON_MEDIA_TYPE = "application/json";
 
     private final SchemaValidator schemaValidator;
     private final ValidatorConfig validatorConfig;
@@ -62,7 +64,7 @@ public class RequestValidator {
         String contentType = Optional.ofNullable(requestEvent.getHeaders())
                 .flatMap(headers -> MapUtil.getValueIgnoreCase(headers, CONTENT_TYPE))
                 .orElse(null);
-        if (contentType==null || contentType.startsWith("application/json")) {
+        if (contentType == null || contentType.regionMatches(true, 0, JSON_MEDIA_TYPE, 0, JSON_MEDIA_TYPE.length())) {
             String body = requestEvent.getBody();
             // skip the body validation if body parser is not in the request chain.
             if(body == null || validatorConfig.isSkipBodyValidation()) return null;
@@ -100,9 +102,31 @@ public class RequestValidator {
         } else {
             return new Status(CONTENT_TYPE_MISMATCH, "application/json");
         }
+        final MediaType mediaType = findJsonMediaType(specBody);
+        if (mediaType == null) {
+            // the operation does not accept JSON.
+            return new Status(CONTENT_TYPE_MISMATCH, JSON_MEDIA_TYPE);
+        }
         return schemaValidator.validate(requestNode,
-                Overlay.toJson((SchemaImpl)specBody.getContentMediaType("application/json").getSchema()),
+                Overlay.toJson((SchemaImpl)mediaType.getSchema()),
                 false, validatorConfig.isHandleNullableField());
+    }
+
+    /**
+     * Find the media type that applies to a JSON request body. The most specific key wins: an exact key, a key that
+     * differs only in case or parameters, then the application/* and *&#47;* ranges.
+     */
+    private static MediaType findJsonMediaType(final RequestBody specBody) {
+        final MediaType exact = specBody.getContentMediaType(JSON_MEDIA_TYPE);
+        if (exact != null) return exact;
+        for (String candidate : List.of(JSON_MEDIA_TYPE, "application/*", "*/*")) {
+            for (String key : specBody.getContentMediaTypes().keySet()) {
+                if (candidate.equalsIgnoreCase(key.split(";", 2)[0].trim())) {
+                    return specBody.getContentMediaType(key);
+                }
+            }
+        }
+        return null;
     }
 
     private Status validateRequestParameters(final APIGatewayProxyRequestEvent requestEvent, final NormalisedPath requestPath, final OpenApiOperation openApiOperation) {

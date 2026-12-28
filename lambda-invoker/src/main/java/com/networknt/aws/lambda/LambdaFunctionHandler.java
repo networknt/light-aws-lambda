@@ -41,6 +41,7 @@ import java.time.Duration;
 import java.util.Base64;
 import java.util.Deque;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
@@ -285,18 +286,7 @@ public class LambdaFunctionHandler implements LightHttpHandler {
             }
         }
         long startTime = System.nanoTime();
-        String httpMethod = exchange.getRequestMethod().toString();
-        String requestPath = exchange.getRequestPath();
-        Map<String, String> headers = convertHeaders(exchange.getRequestHeaders());
-        Map<String, String> queryStringParameters = convertQueryParameters(exchange.getQueryParameters());
-        Map<String, String> pathParameters = convertPathParameters(exchange.getPathParameters());
-        String body = exchange.getAttachment(AttachmentConstants.REQUEST_BODY_STRING);
-        if(logger.isTraceEnabled()) {
-            logger.trace("requestPath = {} httpMethod = {} body = {}", requestPath, httpMethod, body);
-            logger.trace("headers = {}", JsonMapper.toJson(headers));
-            logger.trace("queryParameters = {}", JsonMapper.toJson(queryStringParameters));
-            logger.trace("pathParameters = {}", JsonMapper.toJson(pathParameters));
-        }
+        APIGatewayProxyRequestEvent requestEvent = createRequestEvent(exchange);
         String endpoint = (String)exchange.getAttachment(AttachmentConstants.AUDIT_INFO).get(Constants.ENDPOINT_STRING);
         String functionName = config.getFunctions().get(endpoint);
         if(functionName == null) {
@@ -319,13 +309,6 @@ public class LambdaFunctionHandler implements LightHttpHandler {
                 if(logger.isDebugEnabled()) logger.debug("Authorization token unchanged. Reusing the shared STS web identity credentials provider.");
             }
         }
-        APIGatewayProxyRequestEvent requestEvent = new APIGatewayProxyRequestEvent();
-        requestEvent.setHttpMethod(httpMethod);
-        requestEvent.setPath(requestPath);
-        requestEvent.setHeaders(headers);
-        requestEvent.setPathParameters(pathParameters);
-        requestEvent.setQueryStringParameters(queryStringParameters);
-        requestEvent.setBody(body);
         String requestBody = JsonMapper.objectMapper.writeValueAsString(requestEvent);
         if(logger.isTraceEnabled()) logger.trace("requestBody = {}", requestBody);
         String res = invokeFunction(client, functionName, requestBody);
@@ -370,28 +353,52 @@ public class LambdaFunctionHandler implements LightHttpHandler {
         return null;
     }
 
-    private Map<String, String> convertHeaders(HeaderMap headerMap) {
+    static APIGatewayProxyRequestEvent createRequestEvent(HttpServerExchange exchange) {
+        String httpMethod = exchange.getRequestMethod().toString();
+        String requestPath = exchange.getRequestPath();
+        Map<String, String> headers = convertHeaders(exchange.getRequestHeaders());
+        APIGatewayProxyRequestEvent requestEvent = new APIGatewayProxyRequestEvent();
+        convertQueryParameters(exchange.getQueryParameters(), requestEvent);
+        Map<String, String> pathParameters = convertPathParameters(exchange.getPathParameters());
+        String body = exchange.getAttachment(AttachmentConstants.REQUEST_BODY_STRING);
+        if(logger.isTraceEnabled()) {
+            logger.trace("requestPath = {} httpMethod = {} body = {}", requestPath, httpMethod, body);
+            logger.trace("headers = {}", JsonMapper.toJson(headers));
+            logger.trace("queryParameters = {}", JsonMapper.toJson(requestEvent.getQueryStringParameters()));
+            logger.trace("pathParameters = {}", JsonMapper.toJson(pathParameters));
+        }
+        requestEvent.setHttpMethod(httpMethod);
+        requestEvent.setPath(requestPath);
+        requestEvent.setHeaders(headers);
+        requestEvent.setPathParameters(pathParameters);
+        requestEvent.setBody(body);
+        return requestEvent;
+    }
+
+    private static Map<String, String> convertHeaders(HeaderMap headerMap) {
         Map<String, String> headers = new HashMap<>();
         if(headerMap != null) {
             for(HttpString headerName : headerMap.getHeaderNames()) {
-                headers.put(headerName.toString(), headerMap.get(headerName).getFirst());
+                var values = headerMap.get(headerName);
+                headers.put(headerName.toString(), Headers.COOKIE.equals(headerName)
+                        ? String.join("; ", values) : values.getFirst());
             }
         }
         return headers;
     }
 
-    private Map<String, String> convertQueryParameters(Map<String, Deque<String>> params) {
-        Map<String, String> queryParameters = new HashMap<>();
-        if(params != null) {
-            for(String key : params.keySet()) {
-                queryParameters.put(key, params.get(key).getFirst());
-            }
-        }
-        return queryParameters;
-
+    private static void convertQueryParameters(Map<String, Deque<String>> params, APIGatewayProxyRequestEvent event) {
+        Map<String, String> first = new HashMap<>();
+        Map<String, List<String>> all = new HashMap<>();
+        params.forEach((name, values) -> {
+            first.put(name, values.getFirst());
+            all.put(name, List.copyOf(values));
+        });
+        event.setQueryStringParameters(first);
+        event.setMultiValueQueryStringParameters(all);
     }
 
-    private Map<String, String> convertPathParameters(Map<String, Deque<String>> params) {
+    private static Map<String, String> convertPathParameters(Map<String, Deque<String>> params) {
         Map<String, String> pathParameters = new HashMap<>();
         if(params != null) {
             for(String key : params.keySet()) {

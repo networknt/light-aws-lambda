@@ -3,12 +3,14 @@ package com.networknt.aws.lambda.validator;
 import com.amazonaws.services.lambda.runtime.events.APIGatewayProxyRequestEvent;
 import tools.jackson.databind.DeserializationFeature;
 import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.node.ObjectNode;
 import tools.jackson.databind.node.StringNode;
 import com.networknt.config.Config;
 import com.networknt.jsonoverlay.Overlay;
 import com.networknt.oas.model.MediaType;
 import com.networknt.oas.model.Parameter;
 import com.networknt.oas.model.RequestBody;
+import com.networknt.oas.model.Schema;
 import com.networknt.oas.model.impl.MediaTypeImpl;
 import com.networknt.oas.model.impl.ParameterImpl;
 import com.networknt.oas.model.impl.RequestBodyImpl;
@@ -40,6 +42,7 @@ public class RequestValidator {
     static final String VALIDATOR_REQUEST_PARAMETER_MISSING = "ERR11001";
     static final String CONTENT_TYPE_MISMATCH = "ERR10015";
     private static final Pattern MEDIA_TYPE = Pattern.compile("[a-z0-9!#$%&^_.+-]+/[a-z0-9!#$%&^_.+-]+");
+    private static final int MAX_DEEP_OBJECT_DEPTH = 32;
     private static final String JSON_MEDIA_TYPE = "application/json";
 
     private final SchemaValidator schemaValidator;
@@ -270,65 +273,129 @@ public class RequestValidator {
         String style = parameter.getStyle() == null ? "form" : parameter.getStyle();
         boolean explode = parameter.getExplode() == null ? "form".equals(style) : parameter.isExplode();
         var schema = parameter.getSchema();
-        String type = schema == null ? null : schema.getType();
+        String type = parameterType(schema);
         List<String> values = query.getOrDefault(name, List.of());
         JsonNode value = null;
         if ("deepObject".equals(style) || ("object".equals(type) && explode)) {
             boolean deep = "deepObject".equals(style);
             // Exploded form objects have no name prefix. Only declared keys can be attributed to them.
             if (!deep && !schema.hasProperties()) return null;
-            value = readExplodedObject(query, parameter, deep);
+            return validateExplodedObject(query, parameter, deep, operation);
         } else if ("array".equals(type)) {
-            var array = Config.getInstance().getMapper().createArrayNode();
-            for (String item : values) {
-                if (item == null || (item.isEmpty() && !parameter.isAllowEmptyValue())) continue;
-                if (explode) {
-                    array.add(item);
-                } else {
-                    for (String part : splitQueryValue(item, style)) array.add(part);
-                }
-            }
-            if (!array.isEmpty()) value = array;
+            value = readArray(values, parameter, explode, style);
         } else {
-            String text = lastValue(values, parameter);
+            if (values.size() > 1) return invalidQuery(parameter);
+            String text = singleValue(values, parameter);
             if (text != null && "object".equals(type)) {
                 String[] parts = splitQueryValue(text, style);
                 if (parts.length % 2 != 0) {
                     return new Status(SchemaValidator.VALIDATOR_SCHEMA, "Expected key/value pairs for " + name);
                 }
                 var object = Config.getInstance().getMapper().createObjectNode();
-                for (int i = 0; i < parts.length; i += 2) object.put(parts[i], parts[i + 1]);
+                for (int i = 0; i < parts.length; i += 2) {
+                    if (object.has(parts[i])) return invalidQuery(parameter);
+                    object.put(parts[i], parts[i + 1]);
+                }
                 value = object;
             } else if (text != null) {
                 value = new StringNode(text);
             }
         }
         if (value != null) return validateParameterValue(value, parameter);
-        return parameter.isRequired()
-                ? new Status(VALIDATOR_REQUEST_PARAMETER_QUERY_MISSING, name, operation.getPathString().original())
-                : null;
+        return missingQuery(parameter, operation);
     }
 
-    private static JsonNode readExplodedObject(Map<String, List<String>> query, Parameter parameter, boolean deep) {
+    private static String parameterType(Schema schema) {
+        if (schema == null) return null;
+        if (schema.getType() != null) return schema.getType();
+        // Referenced allOf branches may cycle back to an already visited schema.
+        return parameterType(schema, Collections.newSetFromMap(new IdentityHashMap<>()));
+    }
+
+    private static String parameterType(Schema schema, Set<Schema> visited) {
+        if (schema == null || !visited.add(schema)) return null;
+        if (schema.getType() != null) return schema.getType();
+        JsonNode source = Overlay.getParsedJson((SchemaImpl) schema);
+        if (source != null && source.has("items")) return "array";
+        if (schema.hasProperties()) return "object";
+        for (Schema part : schema.getAllOfSchemas()) {
+            String type = parameterType(part, visited);
+            if (type != null) return type;
+        }
+        return null;
+    }
+
+    private static JsonNode readArray(List<String> values, Parameter parameter, boolean explode, String style) {
+        var array = Config.getInstance().getMapper().createArrayNode();
+        if (parameter.isAllowEmptyValue() && values.size() == 1 && "".equals(values.get(0))) return array;
+        for (String item : values) {
+            if (item == null || (item.isEmpty() && !parameter.isAllowEmptyValue())) continue;
+            if (explode) {
+                array.add(item);
+            } else {
+                for (String part : splitQueryValue(item, style)) array.add(part);
+            }
+        }
+        return array.isEmpty() ? null : array;
+    }
+
+    private Status validateExplodedObject(Map<String, List<String>> query, Parameter parameter,
+                                          boolean deep, OpenApiOperation operation) {
         var object = Config.getInstance().getMapper().createObjectNode();
         String prefix = parameter.getName() + "[";
         for (var entry : query.entrySet()) {
             String key = entry.getKey();
+            Schema property = parameter.getSchema();
+            String[] names;
             if (deep) {
                 if (!key.startsWith(prefix) || !key.endsWith("]")) continue;
-                key = key.substring(prefix.length(), key.length() - 1);
-            } else if (!parameter.getSchema().hasProperty(key)) {
-                continue;
+                names = key.substring(prefix.length(), key.length() - 1).split("\\]\\[", -1);
+                if (names.length > MAX_DEEP_OBJECT_DEPTH) return invalidQuery(parameter);
+            } else {
+                if (!property.hasProperty(key)) continue;
+                names = new String[]{key};
             }
-            String field = lastValue(entry.getValue(), parameter);
-            if (field != null) object.put(key, field);
+            for (String name : names) {
+                property = property != null && property.hasProperty(name) ? property.getProperty(name) : null;
+            }
+            List<String> values = entry.getValue();
+            JsonNode field;
+            if ("array".equals(parameterType(property))) {
+                field = readArray(values, parameter, true, "form");
+            } else {
+                if (values.size() > 1) return invalidQuery(parameter);
+                String text = singleValue(values, parameter);
+                field = text == null ? null : new StringNode(text);
+            }
+            if (field == null) continue;
+            // Reject collisions such as f[a]=1 and f[a][b]=2 in either order.
+            ObjectNode parent = object;
+            for (int i = 0; i < names.length - 1; i++) {
+                JsonNode existing = parent.get(names[i]);
+                if (existing == null) parent = parent.putObject(names[i]);
+                else if (existing instanceof ObjectNode nested) parent = nested;
+                else return invalidQuery(parameter);
+            }
+            String leaf = names[names.length - 1];
+            if (parent.has(leaf)) return invalidQuery(parameter);
+            parent.set(leaf, field);
         }
-        return object.isEmpty() ? null : object;
+        return object.isEmpty() ? missingQuery(parameter, operation) : validateParameterValue(object, parameter);
     }
 
-    private static String lastValue(List<String> values, Parameter parameter) {
+    private static Status invalidQuery(Parameter parameter) {
+        return new Status(SchemaValidator.VALIDATOR_SCHEMA, "Invalid query serialization for " + parameter.getName());
+    }
+
+    private static Status missingQuery(Parameter parameter, OpenApiOperation operation) {
+        return parameter.isRequired()
+                ? new Status(VALIDATOR_REQUEST_PARAMETER_QUERY_MISSING, parameter.getName(), operation.getPathString().original())
+                : null;
+    }
+
+    private static String singleValue(List<String> values, Parameter parameter) {
         if (values.isEmpty()) return null;
-        String value = values.get(values.size() - 1);
+        String value = values.get(0);
         return value != null && (parameter.isAllowEmptyValue() || !value.isEmpty()) ? value : null;
     }
 
@@ -346,6 +413,10 @@ public class RequestValidator {
         Map<String, List<String>> cookies = null;
         for (Parameter parameter : parameters) {
             if (!ParameterType.is(parameter.getIn(), ParameterType.COOKIE)) continue;
+            // The Cookie header parser only decodes scalar cookies. Complex form cookies
+            // can spread one value across several names and must not be treated as strings.
+            String type = parameterType(parameter.getSchema());
+            if ("object".equals(type) || "array".equals(type)) continue;
             if (cookies == null) cookies = readCookies(event);
             List<String> values = cookies.get(parameter.getName());
             if (values == null) {
@@ -410,12 +481,21 @@ public class RequestValidator {
                                   final Parameter headerParameter) {
         final Optional<String> headerValue = Optional.ofNullable(requestEvent.getHeaders())
                 .flatMap(headers -> MapUtil.getValueIgnoreCase(headers, headerParameter.getName()));
-        if (headerValue.isEmpty()) {
-            if (headerParameter.isRequired()) {
-                return new Status(VALIDATOR_REQUEST_PARAMETER_HEADER_MISSING, headerParameter.getName(), openApiOperation.getPathString().original());
+        if (headerValue.isPresent()) return validateParameterValue(headerValue.get(), headerParameter);
+        boolean found = false;
+        if (requestEvent.getMultiValueHeaders() != null) {
+            for (var entry : requestEvent.getMultiValueHeaders().entrySet()) {
+                if (!headerParameter.getName().equalsIgnoreCase(entry.getKey()) || entry.getValue() == null) continue;
+                for (String value : entry.getValue()) {
+                    if (value == null) continue;
+                    found = true;
+                    Status status = validateParameterValue(value, headerParameter);
+                    if (status != null) return status;
+                }
             }
-        } else {
-            return validateParameterValue(headerValue.get(), headerParameter);
+        }
+        if (!found && headerParameter.isRequired()) {
+            return new Status(VALIDATOR_REQUEST_PARAMETER_HEADER_MISSING, headerParameter.getName(), openApiOperation.getPathString().original());
         }
         return null;
     }

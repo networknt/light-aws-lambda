@@ -21,11 +21,16 @@ class RequestParameterTest {
             """;
 
     private Status validate(String inherited, String operation, APIGatewayProxyRequestEvent event) throws Exception {
+        return validate("3.0.3", inherited, operation, event);
+    }
+
+    private Status validate(String version, String inherited, String operation, APIGatewayProxyRequestEvent event) throws Exception {
         var spec = (OpenApi3) new OpenApiParser().parse("""
-                {"openapi":"3.0.3","info":{"title":"parameters","version":"1"},
+                {"openapi":"%s","info":{"title":"parameters","version":"1"},
+                 "components":{"schemas":{"Ids":{"type":"array","items":{"type":"integer"}}}},
                  "paths":{"/items":{"parameters":[%s],"get":{"parameters":[%s],
                  "responses":{"200":{"description":"OK"}}}}}}
-                """.formatted(inherited, operation), Path.of("parameters.json").toUri().toURL(), false);
+                """.formatted(version, inherited, operation), Path.of("parameters.json").toUri().toURL(), false);
         var path = spec.getPath("/items");
         var route = new ApiNormalisedPath("/items", "");
         var op = new OpenApiOperation(route, path, "get", path.getOperation("get"));
@@ -286,5 +291,117 @@ class RequestParameterTest {
                 """;
         error("ERR11004", validate(scalar, "", repeated("n", "bad", "1")));
         error("ERR11004", validate(scalar, "", repeated("n", "1", "bad")));
+    }
+
+    @Test
+    void arrayAlternativesValidateEveryItemRegardlessOfBranchOrder() throws Exception {
+        for (String keyword : List.of("anyOf", "oneOf")) {
+            String parameter = """
+                    {"in":"query","name":"f","schema":{"%s":[{"type":"null"},
+                     {"type":"array","minItems":2,"items":{"type":"integer"}}]}}
+                    """.formatted(keyword);
+            assertNull(validate(parameter, "", repeated("f", "1", "2")));
+            error("ERR11004", validate("", parameter, repeated("f", "bad", "2")));
+            error("ERR11004", validate(parameter, "", query("f", "1")));
+        }
+    }
+
+    @Test
+    void scalarOrArrayAcceptsBothSerializations() throws Exception {
+        String parameter = """
+                {"in":"query","name":"f","schema":{"anyOf":[{"type":"string","enum":["all"]},
+                 {"type":"array","items":{"type":"integer"}}]}}
+                """;
+        assertNull(validate(parameter, "", query("f", "all")));
+        assertNull(validate(parameter, "", repeated("f", "1", "2")));
+        error("ERR11004", validate(parameter, "", repeated("f", "bad", "2")));
+    }
+
+    @Test
+    void emptyAndContentSchemasAllowRepeatedQueryValuesButStillRequirePresence() throws Exception {
+        for (String definition : List.of("\"schema\":{}", "\"content\":{\"application/json\":{}}")) {
+            String parameter = "{\"in\":\"query\",\"name\":\"f\",\"required\":true," + definition + "}";
+            assertNull(validate(parameter, "", repeated("f", "a", "b")));
+            error("ERR11000", validate("", parameter, new APIGatewayProxyRequestEvent()));
+        }
+    }
+
+    @Test
+    void untypedConstraintsCheckEachRepeatedValue() throws Exception {
+        String parameter = """
+                {"in":"query","name":"f","schema":{"pattern":"^[a-z]+$"}}
+                """;
+        assertNull(validate(parameter, "", repeated("f", "a", "b")));
+        error("ERR11004", validate(parameter, "", repeated("f", "1", "b")));
+    }
+
+    @Test
+    void deepObjectFindsArrayPropertiesInCompositionsAndAdditionalProperties() throws Exception {
+        String array = """
+                {"type":"array","minItems":2,"items":{"type":"integer"}}
+                """;
+        for (String fields : List.of("""
+                "allOf":[{"properties":{"x":%s}}]
+                """, """
+                "additionalProperties":%s
+                """, """
+                "properties":{"x":{"oneOf":[{"type":"null"},%s]}}
+                """)) {
+            String parameter = """
+                    {"in":"query","name":"f","style":"deepObject","required":true,
+                     "schema":{"type":"object",%s}}
+                    """.formatted(fields.formatted(array));
+            assertNull(validate(parameter, "", repeated("f[x]", "1", "2")), fields);
+            error("ERR11004", validate(parameter, "", repeated("f[x]", "bad", "2")));
+            error("ERR11004", validate(parameter, "", query("f[x]", "1")));
+        }
+    }
+
+    @Test
+    void deepObjectAllowsRepeatedUnconstrainedFieldsButRejectsRepeatedScalars() throws Exception {
+        String parameter = """
+                {"in":"query","name":"f","style":"deepObject","schema":{"type":"object",
+                 "properties":{"n":{"type":"integer"}}}}
+                """;
+        assertNull(validate(parameter, "", repeated("f[free]", "a", "b")));
+        error("ERR11004", validate(parameter, "", repeated("f[n]", "bad", "2")));
+        error("ERR11004", validate(parameter, "", repeated("f[n][]", "bad", "2")));
+    }
+
+    @Test
+    void trailingBracketsBindToArrayPropertyEvenForOneItem() throws Exception {
+        String parameter = """
+                {"in":"query","name":"f","style":"deepObject","schema":{"type":"object","required":["a"],
+                 "properties":{"a":{"type":"object","required":["ids"],"additionalProperties":false,
+                 "properties":{"ids":{"type":"array","items":{"type":"integer"}}}}}}}
+                """;
+        assertNull(validate(parameter, "", repeated("f[a][ids][]", "1", "2")));
+        assertNull(validate(parameter, "", query("f[a][ids][]", "1")));
+        error("ERR11004", validate(parameter, "", repeated("f[a][ids][]", "bad", "2")));
+    }
+
+    @Test
+    void openApi31NullableListsAndReferencedArraysCheckEveryValue() throws Exception {
+        for (String schema : List.of("""
+                {"type":["array","null"],"items":{"type":"integer"}}
+                """, """
+                {"oneOf":[{"type":"null"},{"$ref":"#/components/schemas/Ids"}]}
+                """, """
+                {"allOf":[{"$ref":"#/components/schemas/Ids"}]}
+                """)) {
+            String parameter = "{\"in\":\"query\",\"name\":\"f\",\"schema\":" + schema + "}";
+            assertNull(validate("3.1.0", parameter, "", repeated("f", "1", "2")), schema);
+            error("ERR11004", validate("3.1.0", parameter, "", repeated("f", "bad", "2")));
+        }
+    }
+
+    @Test
+    void explodedFormRecognizesPropertiesDeclaredByAllOf() throws Exception {
+        String filter = """
+                {"in":"query","name":"f","required":true,"schema":{"type":"object","allOf":[
+                 {"properties":{"ids":{"$ref":"#/components/schemas/Ids"}}}]}}
+                """;
+        assertNull(validate(filter, "", repeated("ids", "1", "2")));
+        error("ERR11004", validate(filter, "", repeated("ids", "bad", "2")));
     }
 }

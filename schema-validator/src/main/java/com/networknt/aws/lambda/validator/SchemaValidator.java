@@ -290,18 +290,13 @@ public class SchemaValidator {
         }
     }
 
-    private enum Shape { SCALAR, ARRAY, OBJECT }
-
-    boolean isMixedScalarArray(JsonNode schema) {
-        Set<Shape> shapes = queryShapes(schema);
-        return shapes.contains(Shape.SCALAR) && shapes.contains(Shape.ARRAY);
-    }
+    enum Shape { SCALAR, ARRAY, OBJECT }
 
     boolean acceptsQueryArray(JsonNode schema, JsonNode value, String name) {
         return queryShapes(schema).contains(Shape.ARRAY) && validateQuery(value, schema, name) == null;
     }
 
-    private Set<Shape> queryShapes(JsonNode schema) {
+    Set<Shape> queryShapes(JsonNode schema) {
         Set<Shape> shapes = EnumSet.noneOf(Shape.class);
         collectShapes(schema, shapes, new HashSet<>());
         return shapes;

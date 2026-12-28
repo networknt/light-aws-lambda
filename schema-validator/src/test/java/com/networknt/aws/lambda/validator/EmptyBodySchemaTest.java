@@ -213,4 +213,69 @@ class EmptyBodySchemaTest {
         assertNull(validate(components, media, "{\"values\":[\"ok\"]}"));
         assertEquals("ERR11004", validate(components, media, "{\"values\":[\"bad\"]}").getCode());
     }
+
+    @Test
+    void bodyConstantsStillRequireJsonNumbersAndBooleans() throws Exception {
+        checkConstraint("{\"const\":5}", "5", "\"5\"");
+        checkConstraint("{\"const\":true}", "true", "\"true\"");
+    }
+
+    @Test
+    void schemaIdentifiersCannotChangeValidationOrReferenceResolution() throws Exception {
+        for (String keyword : new String[]{"id", "$id", "$schema"}) {
+            String media = """
+                    {"schema":{"type":"array","%s":"urn:test:schema","items":{"$ref":"#/components/schemas/Envelope"}}}
+                    """.formatted(keyword);
+            assertNull(validate(COMPONENTS, media, "[{\"n\":1}]"), keyword);
+            assertEquals("ERR11004", validate(COMPONENTS, media, "[{\"n\":false}]").getCode(), keyword);
+        }
+    }
+
+    @Test
+    void identifiersAreRemovedOnlyAtSchemaPositions() throws Exception {
+        checkConstraint("""
+                {"type":"object","patternProperties":{"^id$":{"id":"ignored","const":5}},
+                 "properties":{"$id":{"const":{"id":"keep","$schema":"keep"}}}}
+                """, "{\"id\":5,\"$id\":{\"id\":\"keep\",\"$schema\":\"keep\"}}", "{\"id\":6}");
+        assertNull(validate("", "{\"schema\":{\"id\":\"ignored\"}}", "1"));
+    }
+
+    @Test
+    void openApi30IgnoresSiblingsOfNestedReferences() throws Exception {
+        String media = """
+                {"schema":{"type":"array","items":{"$ref":"#/components/schemas/Envelope","const":false}}}
+                """;
+        assertNull(validate(COMPONENTS, media, "[{\"n\":1}]"));
+        assertEquals("ERR11004", validate(COMPONENTS, media, "[{\"n\":false}]").getCode());
+    }
+
+    @Test
+    void openApi31RetainsSiblingsOfNestedReferences() throws Exception {
+        var spec = (OpenApi3) new OpenApiParser().parse("""
+                {"openapi":"3.1.0","info":{"title":"refs","version":"1"},"paths":{},
+                 "components":{"schemas":{"Value":{"type":"integer"},
+                 "List":{"type":"array","items":{"$ref":"#/components/schemas/Value","const":1}}}}}
+                """, Path.of("refs.json").toUri().toURL(), false);
+        var validator = new SchemaValidator(spec);
+        var mapper = com.networknt.config.Config.getInstance().getMapper();
+        var ref = mapper.readTree("{\"$ref\":\"#/components/schemas/List\"}");
+        assertNull(validator.validate(mapper.readTree("[1]"), ref, false, false));
+        assertEquals("ERR11004", validator.validate(mapper.readTree("[2]"), ref, false, false).getCode());
+    }
+
+    @Test
+    void referencedConstantsStayStrictForBodiesAfterParameterValidation() throws Exception {
+        var spec = (OpenApi3) new OpenApiParser().parse("""
+                {"openapi":"3.0.3","info":{"title":"refs","version":"1"},"paths":{},
+                 "components":{"schemas":{"Five":{"const":5}}}}
+                """, Path.of("refs.json").toUri().toURL(), false);
+        var validator = new SchemaValidator(spec);
+        var mapper = com.networknt.config.Config.getInstance().getMapper();
+        var ref = mapper.readTree("{\"allOf\":[{\"$ref\":\"#/components/schemas/Five\"}]}");
+        var text = mapper.readTree("\"5\"");
+        assertNull(validator.validate(text, ref, "count"));
+        assertEquals("ERR11004", validator.validate(mapper.readTree("\"6\""), ref, "count").getCode());
+        assertEquals("ERR11004", validator.validate(text, ref, false, false).getCode());
+        assertNull(validator.validate(mapper.readTree("5"), ref, false, false));
+    }
 }

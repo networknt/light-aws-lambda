@@ -270,4 +270,39 @@ class ParameterInheritanceTest {
         assertNotNull(status, schema);
         assertEquals(SchemaValidator.VALIDATOR_SCHEMA_INVALID_JSON, status.getCode());
     }
+
+    private Status queryValue(String schema, String value) throws Exception {
+        String parameters = PATH_PARAMETERS + """
+                ,{"in":"query","name":"tenant","schema":%s}
+                """.formatted(schema);
+        return validate(parameters, "", Map.of("tenant", value), Map.of("petId", "cat"));
+    }
+
+    @Test
+    void numericAndBooleanConstantsAcceptMatchingParameterText() throws Exception {
+        for (String literal : new String[]{"5", "true", "false"}) {
+            String schema = "{\"const\":" + literal + "}";
+            assertNull(queryValue(schema, literal), literal);
+            assertEquals(SchemaValidator.VALIDATOR_SCHEMA, queryValue(schema, "other").getCode());
+        }
+    }
+
+    @Test
+    void notRejectsMatchingParameterConstants() throws Exception {
+        for (String literal : new String[]{"5", "true"}) {
+            String schema = "{\"not\":{\"const\":" + literal + "}}";
+            assertNull(queryValue(schema, "other"));
+            assertEquals(SchemaValidator.VALIDATOR_SCHEMA, queryValue(schema, literal).getCode());
+        }
+    }
+
+    @Test
+    void constantAndEnumBothApplyToParameters() throws Exception {
+        String schema = """
+                {"type":"integer","enum":[4,5],"const":5}
+                """;
+        assertNull(queryValue(schema, "5"));
+        assertEquals(SchemaValidator.VALIDATOR_SCHEMA, queryValue(schema, "4").getCode());
+        assertEquals(SchemaValidator.VALIDATOR_SCHEMA, queryValue("{\"enum\":[4],\"const\":5}", "5").getCode());
+    }
 }

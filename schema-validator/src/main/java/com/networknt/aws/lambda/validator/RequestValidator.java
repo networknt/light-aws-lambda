@@ -1,6 +1,7 @@
 package com.networknt.aws.lambda.validator;
 
 import com.amazonaws.services.lambda.runtime.events.APIGatewayProxyRequestEvent;
+import tools.jackson.databind.DeserializationFeature;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.node.StringNode;
 import com.networknt.config.Config;
@@ -24,6 +25,7 @@ import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
+import java.util.regex.Pattern;
 
 import static com.networknt.aws.lambda.utility.HeaderKey.CONTENT_TYPE;
 import static java.util.Objects.requireNonNull;
@@ -35,6 +37,7 @@ public class RequestValidator {
     static final String VALIDATOR_REQUEST_PARAMETER_HEADER_MISSING = "ERR11017";
     static final String VALIDATOR_REQUEST_PARAMETER_QUERY_MISSING = "ERR11000";
     static final String CONTENT_TYPE_MISMATCH = "ERR10015";
+    private static final Pattern MEDIA_TYPE = Pattern.compile("[a-z0-9!#$%&^_.+-]+/[a-z0-9!#$%&^_.+-]+");
     private static final String JSON_MEDIA_TYPE = "application/json";
 
     private final SchemaValidator schemaValidator;
@@ -63,70 +66,83 @@ public class RequestValidator {
         requireNonNull(openApiOperation, "An OpenAPI operation is required");
 
         Status status = validateRequestParameters(requestEvent, requestPath, openApiOperation);
-        if(status != null) return status;
-        String contentType = Optional.ofNullable(requestEvent.getHeaders())
-                .flatMap(headers -> MapUtil.getValueIgnoreCase(headers, CONTENT_TYPE))
-                .orElse(null);
-        if (contentType == null || contentType.regionMatches(true, 0, JSON_MEDIA_TYPE, 0, JSON_MEDIA_TYPE.length())) {
-            String body = requestEvent.getBody();
-            // skip the body validation if body parser is not in the request chain.
-            if(body == null || validatorConfig.isSkipBodyValidation()) return null;
-            status = validateRequestBody(body, openApiOperation);
-        }
-        return status;
+        if (status != null || validatorConfig.isSkipBodyValidation()) return status;
+        return validateRequestBody(requestEvent, openApiOperation);
     }
 
-    private Status validateRequestBody(String requestBody, final OpenApiOperation openApiOperation) {
-        final RequestBody specBody = openApiOperation.getOperation().getRequestBody();
-
-        if (requestBody != null && specBody == null) {
-            return new Status(VALIDATOR_REQUEST_BODY_UNEXPECTED, openApiOperation.getMethod(), openApiOperation.getPathString().original());
+    private Status validateRequestBody(APIGatewayProxyRequestEvent event, OpenApiOperation operation) {
+        RequestBody specBody = operation.getOperation().getRequestBody();
+        boolean declared = specBody != null && Overlay.isPresent((RequestBodyImpl) specBody);
+        String body = event.getBody();
+        if (body == null || body.isEmpty()) {
+            return declared && Boolean.TRUE.equals(specBody.getRequired())
+                    ? new Status(VALIDATOR_REQUEST_BODY_MISSING, operation.getMethod(), operation.getPathString().original())
+                    : null;
+        }
+        if (!declared) {
+            return new Status(VALIDATOR_REQUEST_BODY_UNEXPECTED, operation.getMethod(), operation.getPathString().original());
         }
 
-        if (specBody == null || !Overlay.isPresent((RequestBodyImpl)specBody)) {
-            return null;
+        String type = requestMediaType(event);
+        MediaType media = findMediaType(specBody, type);
+        if (media == null) {
+            return new Status(415, "ERR11108", "CONTENT_TYPE_NOT_SUPPORTED",
+                    "The request media type is not supported for this operation.");
         }
+        if (!JSON_MEDIA_TYPE.equals(type)) return null;
 
-        if (requestBody == null) {
-            if (specBody.getRequired() != null && specBody.getRequired()) {
-                return new Status(VALIDATOR_REQUEST_BODY_MISSING, openApiOperation.getMethod(), openApiOperation.getPathString().original());
+        JsonNode value;
+        try {
+            if (Boolean.TRUE.equals(event.getIsBase64Encoded())) {
+                byte[] bytes = Base64.getDecoder().decode(body);
+                body = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString();
             }
-            return null;
-        }
-        // the body can be converted to JsonNode here. If not, an error is returned.
-        JsonNode requestNode = null;
-        requestBody = requestBody.trim();
-        if(requestBody.startsWith("{") || requestBody.startsWith("[")) {
-            try {
-                requestNode = Config.getInstance().getMapper().readTree(requestBody);
-            } catch (Exception e) {
-                return new Status(CONTENT_TYPE_MISMATCH, "application/json");
-            }
-        } else {
-            return new Status(CONTENT_TYPE_MISMATCH, "application/json");
-        }
-        final MediaType mediaType = findJsonMediaType(specBody);
-        if (mediaType == null) {
-            // the operation does not accept JSON.
+            value = Config.getInstance().getMapper().reader()
+                    .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS).readTree(body);
+        } catch (Exception e) {
             return new Status(CONTENT_TYPE_MISMATCH, JSON_MEDIA_TYPE);
         }
-        return schemaValidator.validate(requestNode,
-                Overlay.toJson((SchemaImpl)mediaType.getSchema()),
+        if (value == null || value.isMissingNode()) {
+            return new Status(CONTENT_TYPE_MISMATCH, JSON_MEDIA_TYPE);
+        }
+        return schemaValidator.validate(value, Overlay.toJson((SchemaImpl) media.getSchema()),
                 false, validatorConfig.isHandleNullableField());
     }
 
-    /**
-     * Find the media type that applies to a JSON request body. The most specific key wins: an exact key, a key that
-     * differs only in case or parameters, then the application/* and *&#47;* ranges.
-     */
-    private static MediaType findJsonMediaType(final RequestBody specBody) {
-        final MediaType exact = specBody.getContentMediaType(JSON_MEDIA_TYPE);
-        if (exact != null) return exact;
-        for (String candidate : List.of(JSON_MEDIA_TYPE, "application/*", "*/*")) {
+    private static String requestMediaType(APIGatewayProxyRequestEvent event) {
+        // API Gateway can supply either map or both. Reject ambiguous types across the two maps.
+        Set<String> types = new HashSet<>();
+        if (event.getHeaders() != null) {
+            event.getHeaders().forEach((name, value) -> {
+                if (CONTENT_TYPE.equalsIgnoreCase(name)) types.add(mediaTypeName(value));
+            });
+        }
+        if (event.getMultiValueHeaders() != null) {
+            event.getMultiValueHeaders().forEach((name, values) -> {
+                if (!CONTENT_TYPE.equalsIgnoreCase(name)) return;
+                if (values == null || values.isEmpty()) types.add("");
+                else values.forEach(value -> types.add(mediaTypeName(value)));
+            });
+        }
+        if (types.isEmpty()) return JSON_MEDIA_TYPE;
+        return types.size() == 1 ? types.iterator().next() : "";
+    }
+
+    private static String mediaTypeName(String value) {
+        if (value == null) return "";
+        int end = value.indexOf(';');
+        return (end < 0 ? value : value.substring(0, end)).trim().toLowerCase(Locale.ROOT);
+    }
+
+    private static MediaType findMediaType(RequestBody specBody, String type) {
+        // Wildcards are allowed in the spec, never in the request Content-Type.
+        if (!MEDIA_TYPE.matcher(type).matches()) return null;
+        String range = type.substring(0, type.indexOf('/')) + "/*";
+        for (String candidate : List.of(type, range, "*/*")) {
+            MediaType exact = specBody.getContentMediaType(candidate);
+            if (exact != null) return exact;
             for (String key : specBody.getContentMediaTypes().keySet()) {
-                if (candidate.equalsIgnoreCase(key.split(";", 2)[0].trim())) {
-                    return specBody.getContentMediaType(key);
-                }
+                if (candidate.equals(mediaTypeName(key))) return specBody.getContentMediaType(key);
             }
         }
         return null;

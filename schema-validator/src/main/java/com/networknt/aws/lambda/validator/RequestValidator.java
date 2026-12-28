@@ -274,6 +274,12 @@ public class RequestValidator {
         boolean explode = parameter.getExplode() == null ? "form".equals(style) : parameter.isExplode();
         ParameterShape shape = new ParameterShape(parameter.getSchema());
         List<String> values = query.getOrDefault(name, List.of());
+        // A named value may be either a scalar or a serialized object. Do not force
+        // an object interpretation when the specification permits both.
+        if (shape.scalar && shape.object && !shape.array && !values.isEmpty()) {
+            if (values.size() > 1) return invalidQuery(parameter);
+            if (singleValue(values, parameter) != null) return null;
+        }
         if ("deepObject".equals(style) || (shape.object && explode && !shape.array)) {
             boolean deep = "deepObject".equals(style);
             // Exploded form objects have no name prefix. Only declared keys can be attributed to them.
@@ -399,7 +405,12 @@ public class RequestValidator {
                 names = new String[]{key};
             }
             ParameterShape property = shape;
-            for (String name : names) property = property.property(name, deep);
+            for (String name : names) {
+                // Indexed arrays are not defined by deepObject. Skip this parameter
+                // instead of interpreting indices as object property names.
+                if (deep && property.array && name.matches("[0-9]+")) return null;
+                property = property.property(name, deep);
+            }
             if (!deep && property.branches.isEmpty()) continue;
 
             List<String> values = entry.getValue();

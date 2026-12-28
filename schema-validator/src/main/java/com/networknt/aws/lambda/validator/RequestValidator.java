@@ -286,6 +286,17 @@ public class RequestValidator {
         }
         if ("deepObject".equals(style) || (shape.object && explode && !shape.array)) {
             boolean deep = "deepObject".equals(style);
+            if (deep && shape.array && query.containsKey(name + "[]")) {
+                if (!values.isEmpty()) return invalidQuery(parameter);
+                String prefix = name + "[";
+                for (String key : query.keySet()) {
+                    if (key.startsWith(prefix) && key.endsWith("]") && !key.equals(name + "[]")) {
+                        return invalidQuery(parameter);
+                    }
+                }
+                JsonNode array = readArray(query.get(name + "[]"), parameter, true, style);
+                return array == null ? missingQuery(parameter, operation) : validateParameterValue(array, parameter);
+            }
             // Exploded form objects have no name prefix. Only declared keys can be attributed to them.
             if (!deep && !shape.hasProperties()) return null;
             return validateExplodedObject(query, parameter, deep, operation, shape);
@@ -304,7 +315,13 @@ public class RequestValidator {
                 if (parts.length % 2 != 0) return invalidQuery(parameter);
                 for (int i = 0; i < parts.length; i += 2) {
                     if (object.has(parts[i])) return invalidQuery(parameter);
-                    object.put(parts[i], parts[i + 1]);
+                    ParameterShape property = queryProperty(shape, parts[i], true);
+                    JsonNode field = new TextNode(parts[i + 1]);
+                    if (property.scalar && property.array && !matchesScalar(property, field, parameter)) {
+                        object.putArray(parts[i]).add(field);
+                    } else {
+                        object.set(parts[i], field);
+                    }
                 }
             }
             return object.isEmpty() ? missingQuery(parameter, operation) : validateParameterValue(object, parameter);
@@ -324,7 +341,9 @@ public class RequestValidator {
 
     // Collect serialization hints only. The full schema still decides whether the value is valid.
     private static final class ParameterShape {
+        private final List<Schema> declarations = new ArrayList<>();
         private final Set<Schema> branches = Collections.newSetFromMap(new IdentityHashMap<>());
+        private final List<JsonNode> mixedPatterns = new ArrayList<>();
         private boolean scalar;
         private boolean array;
         private boolean object;
@@ -334,7 +353,13 @@ public class RequestValidator {
         }
 
         private void include(Schema schema) {
-            if (schema == null || !branches.add(schema)) return;
+            if (schema == null) return;
+            declarations.add(schema);
+            includeBranch(schema);
+        }
+
+        private void includeBranch(Schema schema) {
+            if (!branches.add(schema)) return;
             JsonNode source = Overlay.getParsedJson((SchemaImpl) schema);
             if (schema.getType() != null) {
                 includeType(schema.getType());
@@ -345,9 +370,9 @@ public class RequestValidator {
                 object |= schema.hasProperties();
                 scalar |= SchemaValidator.hasScalarType(source);
             }
-            schema.getAllOfSchemas().forEach(this::include);
-            schema.getAnyOfSchemas().forEach(this::include);
-            schema.getOneOfSchemas().forEach(this::include);
+            schema.getAllOfSchemas().forEach(this::includeBranch);
+            schema.getAnyOfSchemas().forEach(this::includeBranch);
+            schema.getOneOfSchemas().forEach(this::includeBranch);
         }
 
         private void includeType(String type) {
@@ -387,6 +412,30 @@ public class RequestValidator {
         }
     }
 
+    // The OpenAPI overlay does not model patternProperties. Read matching
+    // alternatives from the source and leave final validation to the full schema.
+    private ParameterShape queryProperty(ParameterShape parent, String name, boolean allowAdditional) {
+        ParameterShape property = parent.property(name, allowAdditional);
+        if (!allowAdditional) return property;
+        for (Schema branch : parent.branches) {
+            JsonNode source = Overlay.getParsedJson((SchemaImpl) branch);
+            if (source == null || !source.has("patternProperties")) continue;
+            for (var entry : source.get("patternProperties").properties()) {
+                if (!schemaValidator.isMixedScalarArray(entry.getValue())) continue;
+                try {
+                    if (Pattern.compile(entry.getKey()).matcher(name).find()) {
+                        property.mixedPatterns.add(entry.getValue());
+                        property.array = true;
+                        property.scalar = true;
+                    }
+                } catch (java.util.regex.PatternSyntaxException ignored) {
+                    // Let schema validation report invalid expressions.
+                }
+            }
+        }
+        return property;
+    }
+
     private static JsonNode readArray(List<String> values, Parameter parameter, boolean explode, String style) {
         var array = Config.getInstance().getMapper().createArrayNode();
         if (parameter.isAllowEmptyValue() && values.size() == 1 && "".equals(values.get(0))) return array;
@@ -405,7 +454,7 @@ public class RequestValidator {
                                           boolean deep, OpenApiOperation operation, ParameterShape shape) {
         var object = Config.getInstance().getMapper().createObjectNode();
         List<IndexedArray> arrays = new ArrayList<>();
-        record Field(String[] path, boolean[] indices, int anonymous, String group, ParameterShape shape,
+        record Field(String[] path, ParameterShape[] containers, int anonymous, String group, ParameterShape shape,
                      boolean brackets, List<String> values) {
             boolean isList() {
                 return brackets || shape.array;
@@ -413,7 +462,7 @@ public class RequestValidator {
         }
         List<Field> fields = new ArrayList<>();
         Map<String, Integer> rowCounts = new HashMap<>();
-        boolean indexedRoot = false;
+
         String prefix = parameter.getName() + "[";
         for (var entry : query.entrySet()) {
             String key = entry.getKey();
@@ -429,12 +478,12 @@ public class RequestValidator {
                 names = new String[]{key};
             }
             ParameterShape property = shape;
-            boolean[] indices = new boolean[names.length];
+            ParameterShape[] containers = new ParameterShape[names.length];
             int anonymous = -1;
             for (int i = 0; i < names.length; i++) {
+                if (deep && property.array) containers[i] = property;
                 if (deep && property.array && names[i].matches("[0-9]*")) {
-                    if (names[i].length() > 1 && names[i].startsWith("0")) return invalidQuery(parameter);
-                    indices[i] = true;
+                    if (!property.object && names[i].length() > 1 && names[i].startsWith("0")) return invalidQuery(parameter);
                     if (names[i].isEmpty()) {
                         if (anonymous >= 0) return invalidQuery(parameter);
                         anonymous = i;
@@ -442,14 +491,14 @@ public class RequestValidator {
                     property = property.items();
                 } else {
                     if (property.array && !property.object) return invalidQuery(parameter);
-                    property = property.property(names[i], deep);
+                    property = queryProperty(property, names[i], deep);
                 }
             }
             if (!deep && property.branches.isEmpty()) continue;
 
             String group = anonymous < 0 ? null : key.substring(0, key.indexOf("[]") + 2);
             List<String> values = entry.getValue();
-            Field field = new Field(names, indices, anonymous, group, property, brackets, values);
+            Field field = new Field(names, containers, anonymous, group, property, brackets, values);
             if (group != null && !field.isList()) rowCounts.merge(group, values.size(), Math::max);
             fields.add(field);
         }
@@ -477,21 +526,24 @@ public class RequestValidator {
                     field = readArray(items, parameter, true, "form");
                 }
                 if (field == null) continue;
-                if (!object.isEmpty() && indexedRoot != input.indices()[0]) return invalidQuery(parameter);
-                indexedRoot = input.indices()[0];
-                if (!putField(object, names, input.indices(), field, arrays)) return invalidQuery(parameter);
+                if (!putField(object, names, input.containers(), field, arrays)) return invalidQuery(parameter);
             }
         }
         // Nested arrays must be completed before the arrays containing them.
         for (int i = arrays.size() - 1; i >= 0; i--) {
-            arrays.get(i).finish();
+            IndexedArray array = arrays.get(i);
+            array.parent().set(array.key(), containerValue(array.rows(), array.shape(), parameter));
         }
         if (object.isEmpty()) return missingQuery(parameter, operation);
-        return validateParameterValue(indexedRoot ? compactRows(object) : object, parameter);
+        return validateParameterValue(deep && shape.array ? containerValue(object, shape, parameter) : object, parameter);
     }
 
     private boolean matchesScalar(ParameterShape property, JsonNode field, Parameter parameter) {
         if (field == null) return false;
+        for (JsonNode pattern : property.mixedPatterns) {
+            if (schemaValidator.validateQuery(field, pattern, parameter.getName()) != null) return false;
+        }
+        if (!property.mixedPatterns.isEmpty()) return true;
         for (Schema branch : property.branches) {
             JsonNode schema = SchemaValidator.validationSchema((SchemaImpl) branch);
             if (SchemaValidator.hasScalarType(schema)
@@ -500,13 +552,15 @@ public class RequestValidator {
         return false;
     }
 
-    private static boolean putField(ObjectNode parent, String[] names, boolean[] indices, JsonNode field,
+    private static boolean putField(ObjectNode parent, String[] names, ParameterShape[] containers, JsonNode field,
                                     List<IndexedArray> arrays) {
         for (int i = 0; i < names.length - 1; i++) {
             JsonNode existing = parent.get(names[i]);
             if (existing == null) {
                 ObjectNode child = parent.putObject(names[i]);
-                if (indices[i + 1]) arrays.add(new IndexedArray(parent, names[i], child));
+                if (containers[i + 1] != null) {
+                    arrays.add(new IndexedArray(parent, names[i], child, containers[i + 1]));
+                }
                 parent = child;
             } else if (existing instanceof ObjectNode nested) {
                 parent = nested;
@@ -520,10 +574,21 @@ public class RequestValidator {
         return true;
     }
 
-    private record IndexedArray(ObjectNode parent, String key, ObjectNode rows) {
-        void finish() {
-            parent.set(key, compactRows(rows));
+    private record IndexedArray(ObjectNode parent, String key, ObjectNode rows, ParameterShape shape) {}
+
+    // Decide after all keys have arrived. Named keys require a map. Numeric
+    // keys can also be map entries when the array interpretation fails.
+    private JsonNode containerValue(ObjectNode rows, ParameterShape shape, Parameter parameter) {
+        if (!shape.object) return compactRows(rows);
+        for (var entry : rows.properties()) {
+            if (!entry.getKey().matches("0|[1-9][0-9]*")) return rows;
         }
+        JsonNode array = compactRows(rows);
+        for (Schema declaration : shape.declarations) {
+            JsonNode schema = SchemaValidator.validationSchema((SchemaImpl) declaration);
+            if (schema != null && schemaValidator.acceptsQueryArray(schema, array, parameter.getName())) return array;
+        }
+        return rows;
     }
 
     // Sort canonical decimal keys numerically without parsing or allocating

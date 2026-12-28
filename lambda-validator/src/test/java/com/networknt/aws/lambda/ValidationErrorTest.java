@@ -54,4 +54,13 @@ class ValidationErrorTest {
             config.setSkipPathPrefixes(saved);
         }
     }
+
+    @Test
+    void callersCanAddCorsHeadersToValidationErrors() {
+        var response = validator.validateRequest(get("/pets").withQueryStringParameters(Map.of("limit", "bad")));
+        assertEquals(400, response.getStatusCode());
+        response.getHeaders().put("Access-Control-Allow-Origin", "https://example.org");
+        assertEquals("https://example.org", response.getHeaders().get("Access-Control-Allow-Origin"));
+        assertEquals("application/json", response.getHeaders().get("Content-Type"));
+    }
 }

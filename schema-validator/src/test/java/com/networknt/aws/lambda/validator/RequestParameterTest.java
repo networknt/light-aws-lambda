@@ -449,4 +449,183 @@ class RequestParameterTest {
                 """;
         error("ERR11004", validate(parameter, "", query("f[a][0]", "bad")));
     }
+
+    @Test
+    void namedScalarMustMatchBeforeTryingCompactObject() throws Exception {
+        for (String keyword : List.of("anyOf", "oneOf")) {
+            String parameter = """
+                    {"in":"query","name":"f","schema":{"%s":[{"type":"integer"},
+                     {"type":"object","required":["a"],"properties":{"a":{"type":"integer"}}}]}}
+                    """.formatted(keyword);
+            assertNull(validate(parameter, "", query("f", "5")));
+            error("ERR11004", validate(parameter, "", query("f", "abc")));
+            error("ERR11004", validate("", parameter, new APIGatewayProxyRequestEvent()
+                    .withQueryStringParameters(Map.of("f", "x", "a", "bad"))));
+            String compact = parameter.replace("\"schema\"", "\"explode\":false,\"schema\"");
+            assertNull(validate("", compact, query("f", "a,5")));
+            error("ERR11004", validate("", compact, query("f", "a,bad")));
+        }
+    }
+
+    @Test
+    void singleValuesMustMatchScalarOrArrayItems() throws Exception {
+        for (String schema : List.of("""
+                {"anyOf":[{"type":"array","items":{"type":"integer"}},{"type":"integer"}]}
+                """, """
+                {"oneOf":[{"type":"string","enum":["all"]},{"$ref":"#/components/schemas/Ids"}]}
+                """, """
+                {"type":["integer","array"],"items":{"type":"integer"}}
+                """)) {
+            String parameter = "{\"in\":\"query\",\"name\":\"f\",\"schema\":" + schema + "}";
+            String deep = """
+                    {"in":"query","name":"f","style":"deepObject","schema":{"type":"object","properties":{"a":%s}}}
+                    """.formatted(schema);
+            assertNull(validate("3.1.0", parameter, "", query("f", "5")), schema);
+            error("ERR11004", validate("3.1.0", parameter, "", query("f", "bad")));
+            error("ERR11004", validate("3.1.0", "", deep, query("f[a]", "bad")));
+            if (schema.contains("oneOf")) {
+                assertNull(validate("3.1.0", parameter, "", query("f", "all")));
+                assertNull(validate("3.1.0", "", deep, query("f[a]", "all")));
+            }
+        }
+    }
+
+    @Test
+    void innerBracketsGroupObjectFieldsByOccurrence() throws Exception {
+        String parameter = """
+                {"in":"query","name":"f","style":"deepObject","schema":{"type":"object","properties":{
+                 "a":{"type":"array","minItems":2,"items":{"type":"object","required":["b","c"],
+                 "properties":{"b":{"type":"integer"},"c":{"type":"integer"}}}}}}}
+                """;
+        var event = new APIGatewayProxyRequestEvent().withMultiValueQueryStringParameters(Map.of(
+                "f[a][][b]", List.of("1", "2"), "f[a][][c]", List.of("3", "4")));
+        assertNull(validate("", parameter, event));
+        assertNull(validate(parameter, "", new APIGatewayProxyRequestEvent().withQueryStringParameters(Map.of(
+                "f[a][1][b]", "2", "f[a][0][b]", "1", "f[a][0][c]", "3", "f[a][1][c]", "4"))));
+        error("ERR11004", validate(parameter, "", event.withMultiValueQueryStringParameters(Map.of(
+                "f[a][][b]", List.of("1", "bad"), "f[a][][c]", List.of("3", "4")))));
+        error("ERR11004", validate(parameter, "", event.withMultiValueQueryStringParameters(Map.of(
+                "f[a][][b]", List.of("1"), "f[a][][c]", List.of("3")))));
+    }
+
+    @Test
+    void indexedArraysCheckItemsAndSiblingsWithoutAllocatingForSparseIndexes() throws Exception {
+        String parameter = """
+                {"in":"query","name":"f","style":"deepObject","schema":{"type":"object","required":["b"],
+                 "properties":{"a":{"$ref":"#/components/schemas/Ids"},"b":{"type":"integer"}}}}
+                """;
+        var event = new APIGatewayProxyRequestEvent();
+        assertNull(validate(parameter, "", event.withQueryStringParameters(Map.of("f[a][0]", "1", "f[b]", "2"))));
+        for (var values : List.of(Map.of("f[a][0]", "1", "f[b]", "bad"),
+                Map.of("f[a][0]", "bad", "f[b]", "2"), Map.of("f[a][0]", "1"),
+                Map.of("f[a][00]", "1", "f[b]", "2"),
+                Map.of("f[a][0]", "1", "f[a]", "2", "f[b]", "3"))) {
+            error("ERR11004", validate("", parameter, event.withQueryStringParameters(values)));
+        }
+    }
+
+    @Test
+    void queryArrayRulesDoNotChangeSharedHeaderComponents() throws Exception {
+        String parameters = """
+                {"in":"header","name":"X-Ids","required":true,"schema":{"$ref":"#/components/schemas/Ids"}},
+                {"in":"query","name":"f","schema":{"anyOf":[{"type":"integer"},{"$ref":"#/components/schemas/Ids"}]}}
+                """;
+        assertNull(validate(parameters, "", query("f", "5").withHeaders(Map.of("X-Ids", "1,2"))));
+        error("ERR11004", validate(parameters, "", query("f", "bad").withHeaders(Map.of("X-Ids", "1,2"))));
+    }
+
+    @Test
+    void plainArraySchemasStillAcceptExistingQuerySerializations() throws Exception {
+        String matrix = """
+                {"in":"query","name":"f","schema":{"type":"array","items":{"type":"array","items":{"type":"integer"}}}}
+                """;
+        assertNull(validate(matrix, "", repeated("f", "1,2", "3,4")));
+        String compact = """
+                {"in":"query","name":"f","explode":false,"schema":{"type":"object","properties":{
+                 "a":{"type":"array","items":{"type":"integer"}}}}}
+                """;
+        assertNull(validate(compact, "", query("f", "a,1")));
+        String pattern = """
+                {"in":"query","name":"f","style":"deepObject","schema":{"type":"object","patternProperties":{
+                 "^a":{"type":"array","items":{"type":"integer"}}}}}
+                """;
+        assertNull(validate("3.1.0", "", pattern, query("f[a]", "1")));
+    }
+
+    @Test
+    void sparseRowsCompactInNumericOrderAfterEmptyValuesAreDropped() throws Exception {
+        String parameter = """
+                {"in":"query","name":"f","style":"deepObject","schema":{"type":"object","properties":{
+                 "a":{"type":"array","items":{"type":"integer"},"minItems":1,"maxItems":2}}}}
+                """;
+        var event = new APIGatewayProxyRequestEvent();
+        assertNull(validate("", parameter, event.withQueryStringParameters(Map.of("f[a][0]", "", "f[a][1]", "2"))));
+        assertNull(validate(parameter, "", event.withQueryStringParameters(Map.of("f[a][2]", "1", "f[a][999999999999]", "2"))));
+        error("ERR11004", validate(parameter, "", query("f[a][20]", "bad")));
+        String ordered = parameter.replace("\"minItems\":1", "\"prefixItems\":[{\"enum\":[\"1\"]},{\"enum\":[\"2\"]}]");
+        assertNull(validate("3.1.0", ordered, "", event.withQueryStringParameters(Map.of("f[a][10]", "2", "f[a][2]", "1"))));
+        error("ERR11004", validate("3.1.0", ordered, "", event.withQueryStringParameters(Map.of("f[a][10]", "1", "f[a][2]", "2"))));
+    }
+
+    @Test
+    void repeatedListInAnonymousRowStaysTogetherAndChecksEveryValue() throws Exception {
+        String parameter = """
+                {"in":"query","name":"f","style":"deepObject","schema":{"type":"object","properties":{
+                 "a":{"type":"array","items":{"type":"object","required":["n","t"],"properties":{
+                 "n":{"type":"string","enum":["x"]},"t":{"type":"array","items":{"type":"integer"}}}}}}}}
+                """;
+        var event = new APIGatewayProxyRequestEvent();
+        assertNull(validate("", parameter, event.withMultiValueQueryStringParameters(Map.of(
+                "f[a][][n]", List.of("x"), "f[a][][t][]", List.of("1", "2")))));
+        assertNull(validate("", parameter, event.withMultiValueQueryStringParameters(Map.of(
+                "f[a][][n]", List.of("x", "x"), "f[a][][t][]", List.of("1", "2")))));
+        error("ERR11004", validate("", parameter, event.withMultiValueQueryStringParameters(Map.of(
+                "f[a][][n]", List.of("x"), "f[a][][t][]", List.of("1", "bad")))));
+        error("ERR11004", validate("", parameter, event.withMultiValueQueryStringParameters(Map.of(
+                "f[a][][n]", List.of("bad"), "f[a][][t][]", List.of("1", "2")))));
+    }
+
+    @Test
+    void deepObjectRootArraysValidateItemsAndSize() throws Exception {
+        String parameter = """
+                {"in":"query","name":"f","style":"deepObject","schema":{"type":"array","minItems":2,"items":{"type":"integer"}}}
+                """;
+        var event = new APIGatewayProxyRequestEvent();
+        assertNull(validate(parameter, "", event.withQueryStringParameters(Map.of("f[0]", "1", "f[1]", "2"))));
+        error("ERR11004", validate(parameter, "", query("f[0]", "1")));
+        error("ERR11004", validate(parameter, "", event.withQueryStringParameters(Map.of("f[0]", "1", "f[1]", "bad"))));
+    }
+
+    @Test
+    void untypedScalarKeywordsWorkAlongsideArraysAndObjects() throws Exception {
+        for (String keyword : List.of("\"enum\":[\"all\"]", "\"const\":\"all\"")) {
+            for (String other : List.of("{\"type\":\"array\",\"items\":{\"type\":\"integer\"}}",
+                    "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"}}}")) {
+                String schema = "{\"oneOf\":[{" + keyword + "}," + other + "]}";
+                String parameter = "{\"in\":\"query\",\"name\":\"f\",\"required\":true,\"schema\":" + schema + "}";
+                assertNull(validate("3.1.0", parameter, "", query("f", "all")));
+                error("ERR11004", validate("3.1.0", parameter, "", query("f", "bad")));
+                String deep = """
+                        {"in":"query","name":"f","style":"deepObject","schema":{"type":"object","properties":{"a":%s}}}
+                        """.formatted(schema);
+                assertNull(validate("3.1.0", "", deep, query("f[a]", "all")));
+                error("ERR11004", validate("3.1.0", "", deep, query("f[a]", "bad")));
+            }
+        }
+    }
+
+    @Test
+    void undeclaredBracketedListDoesNotCreateAnonymousRows() throws Exception {
+        String parameter = """
+                {"in":"query","name":"f","style":"deepObject","schema":{"type":"object","properties":{
+                 "a":{"type":"array","items":{"type":"object","required":["n"],"additionalProperties":true,
+                 "properties":{"n":{"type":"string","enum":["x"]}}}}}}}
+                """;
+        var event = new APIGatewayProxyRequestEvent().withMultiValueQueryStringParameters(Map.of(
+                "f[a][][n]", List.of("x"), "f[a][][z][]", List.of("1", "2")));
+        assertNull(validate("", parameter, event));
+        error("ERR11004", validate(parameter.replace("true", "false"), "", event));
+        error("ERR11004", validate(parameter, "", event.withMultiValueQueryStringParameters(Map.of(
+                "f[a][][n]", List.of("bad"), "f[a][][z][]", List.of("1", "2")))));
+    }
 }

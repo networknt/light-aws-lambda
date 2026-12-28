@@ -8,6 +8,7 @@ import com.networknt.jsonoverlay.Overlay;
 import com.networknt.oas.model.MediaType;
 import com.networknt.oas.model.Parameter;
 import com.networknt.oas.model.RequestBody;
+import com.networknt.oas.model.impl.ParameterImpl;
 import com.networknt.oas.model.impl.RequestBodyImpl;
 import com.networknt.oas.model.impl.SchemaImpl;
 import com.networknt.openapi.NormalisedPath;
@@ -259,9 +260,18 @@ public class RequestValidator {
 
 
     private Status validateParameterValue(final String value, final Parameter parameter) {
-        final JsonNode schema = parameter.getSchema() == null ? null : Overlay.toJson((SchemaImpl)parameter.getSchema());
-        // An empty schema, or a parameter that uses content instead, has no schema constraints to check.
-        if (schema == null || schema.isMissingNode()) return null;
+        SchemaImpl model = (SchemaImpl) parameter.getSchema();
+        JsonNode schema = model == null ? null : Overlay.toJson(model);
+        if (schema == null || schema.isMissingNode()) {
+            // The parser also emits a missing node for unresolved refs and unsupported keywords.
+            JsonNode source = Overlay.getParsedJson((ParameterImpl) parameter);
+            if (source != null && source.isObject()) {
+                JsonNode declared = source.get("schema");
+                if (declared == null || (declared.isObject() && declared.isEmpty())) return null;
+            }
+            LOG.error("Unable to load schema for {} parameter {}", parameter.getIn(), parameter.getName());
+            return new Status(SchemaValidator.VALIDATOR_SCHEMA_INVALID_JSON, "Unable to load parameter schema");
+        }
         return schemaValidator.validate(new StringNode(value), schema, parameter.getName());
     }
 

@@ -1,0 +1,201 @@
+package com.networknt.aws.lambda.validator;
+
+import com.amazonaws.services.lambda.runtime.events.APIGatewayProxyRequestEvent;
+import com.networknt.oas.OpenApiParser;
+import com.networknt.oas.model.OpenApi3;
+import com.networknt.openapi.ApiNormalisedPath;
+import com.networknt.openapi.OpenApiOperation;
+import com.networknt.openapi.ValidatorConfig;
+import com.networknt.status.Status;
+import org.junit.jupiter.api.Test;
+
+import java.nio.file.Path;
+import java.util.List;
+import java.util.Map;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class RequestParameterTest {
+    private static final String COOKIE = """
+            {"in":"cookie","name":"session","required":true,"schema":{"type":"string","enum":["a=b"]}}
+            """;
+
+    private Status validate(String inherited, String operation, APIGatewayProxyRequestEvent event) throws Exception {
+        var spec = (OpenApi3) new OpenApiParser().parse("""
+                {"openapi":"3.0.3","info":{"title":"parameters","version":"1"},
+                 "paths":{"/items":{"parameters":[%s],"get":{"parameters":[%s],
+                 "responses":{"200":{"description":"OK"}}}}}}
+                """.formatted(inherited, operation), Path.of("parameters.json").toUri().toURL(), false);
+        var path = spec.getPath("/items");
+        var route = new ApiNormalisedPath("/items", "");
+        var op = new OpenApiOperation(route, path, "get", path.getOperation("get"));
+        return new RequestValidator(new SchemaValidator(spec), ValidatorConfig.load())
+                .validateRequest(route, event.withPath("/items").withHttpMethod("GET"), op);
+    }
+
+    private APIGatewayProxyRequestEvent query(String name, String value) {
+        return new APIGatewayProxyRequestEvent().withQueryStringParameters(Map.of(name, value));
+    }
+
+    private void error(String code, Status status) {
+        assertNotNull(status, code);
+        assertEquals(code, status.getCode());
+    }
+
+    @Test
+    void emptyQueryValuesAreAbsentByDefaultAndWhenExplicitlyDisabled() throws Exception {
+        for (String flag : List.of("", ",\"allowEmptyValue\":false")) {
+            String required = """
+                    {"in":"query","name":"f","required":true,"schema":{"type":"string"}%s}
+                    """.formatted(flag);
+            String optional = """
+                    {"in":"query","name":"f","schema":{"type":"integer"}%s}
+                    """.formatted(flag);
+            error("ERR11000", validate(required, "", query("f", "")));
+            error("ERR11000", validate("", required, query("f", "")));
+            assertNull(validate(optional, "", query("f", "")));
+            assertNull(validate("", optional, query("f", "")));
+            assertNull(validate(required, "", query("f", "x")));
+            error("ERR11004", validate(optional, "", query("f", "bad")));
+        }
+    }
+
+    @Test
+    void operationCanOverrideEmptyQueryPolicyWithoutDisablingSchemaChecks() throws Exception {
+        String allow = """
+                {"in":"query","name":"f","required":true,"allowEmptyValue":true,"schema":{"type":"string"}}
+                """;
+        String deny = allow.replace("Value\":true", "Value\":false");
+        assertNull(validate(deny, allow, query("f", "")));
+        error("ERR11000", validate(allow, deny, query("f", "")));
+        error("ERR11000", validate(deny, allow, new APIGatewayProxyRequestEvent()));
+        String integer = allow.replace("string", "integer").replace("\"required\":true,", "");
+        error("ERR11004", validate("", integer, query("f", "")));
+        assertNull(validate(integer, "", query("f", "42")));
+    }
+
+    @Test
+    void repeatedKeysUseTheFullGatewayListAndValidateEachItem() throws Exception {
+        String ids = """
+                {"in":"query","name":"ids","required":true,
+                 "schema":{"type":"array","minItems":2,"items":{"type":"integer"}}}
+                """;
+        var event = query("ids", "2").withMultiValueQueryStringParameters(Map.of("ids", List.of("1", "2")));
+        assertNull(validate(ids, "", event));
+        event.setQueryStringParameters(null);
+        assertNull(validate("", ids, event));
+        event.setMultiValueQueryStringParameters(Map.of("ids", List.of("bad", "2")));
+        error("ERR11004", validate(ids, "", event));
+        error("ERR11004", validate(ids, "", query("ids", "1")));
+        error("ERR11000", validate(ids, "", query("ids", "")));
+    }
+
+    @Test
+    void delimitedArraysRespectStyleAndExplode() throws Exception {
+        for (String style : List.of("form", "spaceDelimited", "pipeDelimited")) {
+            String delimiter = style.equals("form") ? "," : style.equals("spaceDelimited") ? " " : "|";
+            String ids = """
+                    {"in":"query","name":"ids","style":"%s","explode":false,
+                     "schema":{"type":"array","minItems":2,"items":{"type":"integer"}}}
+                    """.formatted(style);
+            assertNull(validate(ids, "", query("ids", "1" + delimiter + "2")));
+            error("ERR11004", validate("", ids, query("ids", "1" + delimiter + "bad")));
+        }
+    }
+
+    @Test
+    void explodedArraysPreserveCommasInsideItems() throws Exception {
+        String ids = """
+                {"in":"query","name":"ids","explode":true,
+                 "schema":{"type":"array","maxItems":1,"items":{"enum":["a,b"]}}}
+                """;
+        assertNull(validate(ids, "", query("ids", "a,b")));
+    }
+
+    @Test
+    void deepObjectChecksPresenceAndProperties() throws Exception {
+        String filter = """
+                {"in":"query","name":"f","required":true,"style":"deepObject","explode":true,
+                 "schema":{"type":"object","required":["a"],"properties":{"a":{"type":"integer"}}}}
+                """;
+        assertNull(validate(filter, "", query("f[a]", "1")));
+        error("ERR11004", validate("", filter, query("f[a]", "bad")));
+        error("ERR11004", validate("", filter, query("f[b]", "1")));
+        error("ERR11000", validate(filter, "", query("other[a]", "1")));
+    }
+
+    @Test
+    void formObjectsSupportNamedFieldsAndAlternatingKeysAndValues() throws Exception {
+        String filter = """
+                {"in":"query","name":"f","required":true,"explode":%s,
+                 "schema":{"type":"object","properties":{"a":{"type":"integer"}}}}
+                """;
+        assertNull(validate(filter.formatted(true), "", query("a", "1")));
+        assertNull(validate("", filter.formatted(false), query("f", "a,1")));
+        error("ERR11004", validate(filter.formatted(false), "", query("f", "a,bad")));
+        error("ERR11004", validate(filter.formatted(false), "", query("f", "a")));
+    }
+
+    @Test
+    void requiredCookiesCannotBeSatisfiedByOtherLocations() throws Exception {
+        var event = query("session", "a=b").withHeaders(Map.of("session", "a=b", "Cookie", "Session=a=b"));
+        error("ERR11001", validate(COOKIE, "", event));
+        error("ERR11001", validate("", COOKIE, event));
+        assertNull(validate(COOKIE, COOKIE.replace("true", "false"), event));
+    }
+
+    @Test
+    void cookieHeaderIsCaseInsensitiveAndValuesCanContainEquals() throws Exception {
+        var event = new APIGatewayProxyRequestEvent().withHeaders(Map.of("cOoKiE", "x=1; session=a=b; y=2"));
+        assertNull(validate(COOKIE, "", event));
+        event.setHeaders(Map.of("Cookie", "session=bad"));
+        error("ERR11004", validate("", COOKIE, event));
+    }
+
+    @Test
+    void multiValueCookiesValidateEveryOccurrence() throws Exception {
+        var event = new APIGatewayProxyRequestEvent()
+                .withMultiValueHeaders(Map.of("COOKIE", List.of("other=1", "session=a=b")));
+        assertNull(validate(COOKIE, "", event));
+        event.setMultiValueHeaders(Map.of("cookie", List.of("session=bad", "session=a=b")));
+        error("ERR11004", validate(COOKIE, "", event));
+    }
+
+    @Test
+    void multiValueOnlyEventsUseTheSameEmptyAndRequiredRules() throws Exception {
+        String required = """
+                {"in":"query","name":"f","required":true,"schema":{"type":"integer"}}
+                """;
+        var event = new APIGatewayProxyRequestEvent().withMultiValueQueryStringParameters(Map.of("f", List.of("")));
+        error("ERR11000", validate("", required, event));
+        event.setMultiValueQueryStringParameters(Map.of("f", List.of("1")));
+        assertNull(validate(required, "", event));
+        event.setMultiValueQueryStringParameters(Map.of("f", List.of("wrong")));
+        error("ERR11004", validate(required, "", event));
+    }
+
+    @Test
+    void cookieOverrideLeavesSameNamedQueryAndOtherCookieRequired() throws Exception {
+        String inherited = COOKIE + """
+                ,{"in":"query","name":"session","required":true,"schema":{"type":"string"}},
+                 {"in":"cookie","name":"tenant","required":true,"schema":{"type":"string"}}
+                """;
+        String override = COOKIE.replace("true", "false");
+        var event = query("session", "query-only");
+        error("ERR11001", validate(inherited, override, event));
+        event.setHeaders(Map.of("cookie", "tenant=abc"));
+        assertNull(validate(inherited, override, event));
+        event.setQueryStringParameters(null);
+        error("ERR11000", validate(inherited, override, event));
+    }
+
+    @Test
+    void operationCanOverrideArrayExplodeSetting() throws Exception {
+        String ids = """
+                {"in":"query","name":"ids","explode":false,
+                 "schema":{"type":"array","minItems":2,"items":{"type":"string"}}}
+                """;
+        assertNull(validate(ids, "", query("ids", "a,b")));
+        error("ERR11004", validate(ids, ids.replace("false", "true"), query("ids", "a,b")));
+    }
+}

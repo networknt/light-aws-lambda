@@ -37,6 +37,7 @@ public class RequestValidator {
     static final String VALIDATOR_REQUEST_BODY_MISSING = "ERR11014";
     static final String VALIDATOR_REQUEST_PARAMETER_HEADER_MISSING = "ERR11017";
     static final String VALIDATOR_REQUEST_PARAMETER_QUERY_MISSING = "ERR11000";
+    static final String VALIDATOR_REQUEST_PARAMETER_MISSING = "ERR11001";
     static final String CONTENT_TYPE_MISMATCH = "ERR10015";
     private static final Pattern MEDIA_TYPE = Pattern.compile("[a-z0-9!#$%&^_.+-]+/[a-z0-9!#$%&^_.+-]+");
     private static final String JSON_MEDIA_TYPE = "application/json";
@@ -181,7 +182,10 @@ public class RequestValidator {
         status = validateQueryParameters(requestEvent, openApiOperation, effective.values());
         if (status != null) return status;
 
-        return validateHeaderParameters(requestEvent, openApiOperation, effective.values());
+        status = validateHeaderParameters(requestEvent, openApiOperation, effective.values());
+        if (status != null) return status;
+
+        return validateCookieParameters(requestEvent, effective.values());
     }
 
     private Status validatePathParameters(final APIGatewayProxyRequestEvent requestEvent, final NormalisedPath requestPath,
@@ -239,38 +243,152 @@ public class RequestValidator {
         }
     }
 
-    private Status validateQueryParameters(final APIGatewayProxyRequestEvent requestEvent,
-                                           final OpenApiOperation openApiOperation, final Collection<Parameter> parameters) {
-        ValidationResult result = validateDeserializedValues(requestEvent, parameters, ParameterType.QUERY);
-
-        if (null!=result.getStatus() || result.getSkippedParameters().isEmpty()) {
-            return result.getStatus();
+    private Status validateQueryParameters(APIGatewayProxyRequestEvent event, OpenApiOperation operation,
+                                           Collection<Parameter> parameters) {
+        Map<String, List<String>> query = new LinkedHashMap<>();
+        if (event.getQueryStringParameters() != null) {
+            event.getQueryStringParameters().forEach((name, value) -> {
+                if (value != null) query.put(name, List.of(value));
+            });
         }
-
-        // validate values that cannot be deserialized or do not need to be deserialized
-        Optional<Status> optional = result.getSkippedParameters()
-                .stream()
-                .map(p -> validateQueryParameter(requestEvent, openApiOperation, p))
-                .filter(s -> s != null)
-                .findFirst();
-
-        return optional.orElse(null);
-    }
-
-
-    private Status validateQueryParameter(final APIGatewayProxyRequestEvent requestEvent,
-                                          final OpenApiOperation openApiOperation,
-                                          final Parameter queryParameter) {
-
-        String queryParameterValue = requestEvent.getQueryStringParameters() != null ? requestEvent.getQueryStringParameters().get(queryParameter.getName()) : null;
-        if ((queryParameterValue == null || queryParameterValue.isEmpty())) {
-            if(queryParameter.getRequired() != null && queryParameter.getRequired()) {
-                return new Status(VALIDATOR_REQUEST_PARAMETER_QUERY_MISSING, queryParameter.getName(), openApiOperation.getPathString().original());
-            }
-        } else {
-            return validateParameterValue(queryParameterValue, queryParameter);
+        // The single-value map can contain just the last occurrence of a repeated key.
+        if (event.getMultiValueQueryStringParameters() != null) {
+            event.getMultiValueQueryStringParameters().forEach((name, values) -> {
+                if (values != null && !values.isEmpty()) query.put(name, values);
+            });
+        }
+        for (Parameter parameter : parameters) {
+            if (!ParameterType.is(parameter.getIn(), ParameterType.QUERY)) continue;
+            Status status = validateQueryParameter(query, operation, parameter);
+            if (status != null) return status;
         }
         return null;
+    }
+
+    private Status validateQueryParameter(Map<String, List<String>> query, OpenApiOperation operation, Parameter parameter) {
+        String name = parameter.getName();
+        String style = parameter.getStyle() == null ? "form" : parameter.getStyle();
+        boolean explode = parameter.getExplode() == null ? "form".equals(style) : parameter.isExplode();
+        var schema = parameter.getSchema();
+        String type = schema == null ? null : schema.getType();
+        List<String> values = query.getOrDefault(name, List.of());
+        JsonNode value = null;
+        if ("deepObject".equals(style) || ("object".equals(type) && explode)) {
+            boolean deep = "deepObject".equals(style);
+            // Exploded form objects have no name prefix. Only declared keys can be attributed to them.
+            if (!deep && !schema.hasProperties()) return null;
+            value = readExplodedObject(query, parameter, deep);
+        } else if ("array".equals(type)) {
+            var array = Config.getInstance().getMapper().createArrayNode();
+            for (String item : values) {
+                if (item == null || (item.isEmpty() && !parameter.isAllowEmptyValue())) continue;
+                if (explode) {
+                    array.add(item);
+                } else {
+                    for (String part : splitQueryValue(item, style)) array.add(part);
+                }
+            }
+            if (!array.isEmpty()) value = array;
+        } else {
+            String text = lastValue(values, parameter);
+            if (text != null && "object".equals(type)) {
+                String[] parts = splitQueryValue(text, style);
+                if (parts.length % 2 != 0) {
+                    return new Status(SchemaValidator.VALIDATOR_SCHEMA, "Expected key/value pairs for " + name);
+                }
+                var object = Config.getInstance().getMapper().createObjectNode();
+                for (int i = 0; i < parts.length; i += 2) object.put(parts[i], parts[i + 1]);
+                value = object;
+            } else if (text != null) {
+                value = new StringNode(text);
+            }
+        }
+        if (value != null) return validateParameterValue(value, parameter);
+        return parameter.isRequired()
+                ? new Status(VALIDATOR_REQUEST_PARAMETER_QUERY_MISSING, name, operation.getPathString().original())
+                : null;
+    }
+
+    private static JsonNode readExplodedObject(Map<String, List<String>> query, Parameter parameter, boolean deep) {
+        var object = Config.getInstance().getMapper().createObjectNode();
+        String prefix = parameter.getName() + "[";
+        for (var entry : query.entrySet()) {
+            String key = entry.getKey();
+            if (deep) {
+                if (!key.startsWith(prefix) || !key.endsWith("]")) continue;
+                key = key.substring(prefix.length(), key.length() - 1);
+            } else if (!parameter.getSchema().hasProperty(key)) {
+                continue;
+            }
+            String field = lastValue(entry.getValue(), parameter);
+            if (field != null) object.put(key, field);
+        }
+        return object.isEmpty() ? null : object;
+    }
+
+    private static String lastValue(List<String> values, Parameter parameter) {
+        if (values.isEmpty()) return null;
+        String value = values.get(values.size() - 1);
+        return value != null && (parameter.isAllowEmptyValue() || !value.isEmpty()) ? value : null;
+    }
+
+    private static String[] splitQueryValue(String value, String style) {
+        // Gateway has already decoded query values.
+        String delimiter = switch (style) {
+            case "pipeDelimited" -> "\\|";
+            case "spaceDelimited" -> " ";
+            default -> ",";
+        };
+        return value.split(delimiter, -1);
+    }
+
+    private Status validateCookieParameters(APIGatewayProxyRequestEvent event, Collection<Parameter> parameters) {
+        Map<String, List<String>> cookies = null;
+        for (Parameter parameter : parameters) {
+            if (!ParameterType.is(parameter.getIn(), ParameterType.COOKIE)) continue;
+            if (cookies == null) cookies = readCookies(event);
+            List<String> values = cookies.get(parameter.getName());
+            if (values == null) {
+                if (parameter.isRequired()) {
+                    return new Status(VALIDATOR_REQUEST_PARAMETER_MISSING, "cookie " + parameter.getName());
+                }
+                continue;
+            }
+            for (String value : values) {
+                Status status = validateParameterValue(value, parameter);
+                if (status != null) return status;
+            }
+        }
+        return null;
+    }
+
+    private static Map<String, List<String>> readCookies(APIGatewayProxyRequestEvent event) {
+        Set<String> headers = new LinkedHashSet<>();
+        if (event.getHeaders() != null) {
+            event.getHeaders().forEach((key, value) -> {
+                if ("Cookie".equalsIgnoreCase(key)) headers.add(value);
+            });
+        }
+        if (event.getMultiValueHeaders() != null) {
+            event.getMultiValueHeaders().forEach((key, values) -> {
+                if ("Cookie".equalsIgnoreCase(key) && values != null) headers.addAll(values);
+            });
+        }
+        Map<String, List<String>> cookies = new LinkedHashMap<>();
+        for (String header : headers) {
+            if (header == null) continue;
+            for (String pair : header.split(";")) {
+                int separator = pair.indexOf('=');
+                if (separator <= 0) continue;
+                String name = pair.substring(0, separator).trim();
+                String value = pair.substring(separator + 1).trim();
+                if (value.length() >= 2 && value.startsWith("\"") && value.endsWith("\"")) {
+                    value = value.substring(1, value.length() - 1);
+                }
+                cookies.computeIfAbsent(name, key -> new ArrayList<>()).add(value);
+            }
+        }
+        return cookies;
     }
 
     private Status validateHeaderParameters(final APIGatewayProxyRequestEvent requestEvent,
@@ -304,6 +422,10 @@ public class RequestValidator {
 
 
     private Status validateParameterValue(final String value, final Parameter parameter) {
+        return validateParameterValue(new StringNode(value), parameter);
+    }
+
+    private Status validateParameterValue(final JsonNode value, final Parameter parameter) {
         JsonNode schema = SchemaValidator.validationSchema((SchemaImpl) parameter.getSchema());
         if (schema == null || schema.isMissingNode()) {
             // A missing schema is permitted for content parameters, but a broken reference must fail.
@@ -312,7 +434,7 @@ public class RequestValidator {
             LOG.error("Unable to load schema for {} parameter {}", parameter.getIn(), parameter.getName());
             return new Status(SchemaValidator.VALIDATOR_SCHEMA_INVALID_JSON, "Unable to load parameter schema");
         }
-        return schemaValidator.validate(new StringNode(value), schema, parameter.getName());
+        return schemaValidator.validate(value, schema, parameter.getName());
     }
 
     private ValidationResult validateDeserializedValues(final APIGatewayProxyRequestEvent requestEvent, final Collection<Parameter> parameters, final ParameterType type) {
@@ -336,8 +458,6 @@ public class RequestValidator {
     private String getDeserializedValue(final APIGatewayProxyRequestEvent requestEvent, final String name, final ParameterType type) {
         if (null != type && StringUtils.isNotBlank(name)) {
             switch(type){
-                case QUERY:
-                    return requestEvent.getQueryStringParameters() != null ? requestEvent.getQueryStringParameters().get(name) : null;
                 case PATH:
                     return requestEvent.getPathParameters() != null ? requestEvent.getPathParameters().get(name) : null;
                 case HEADER:

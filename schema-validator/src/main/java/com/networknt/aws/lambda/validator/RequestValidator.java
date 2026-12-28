@@ -8,6 +8,7 @@ import com.networknt.jsonoverlay.Overlay;
 import com.networknt.oas.model.MediaType;
 import com.networknt.oas.model.Parameter;
 import com.networknt.oas.model.RequestBody;
+import com.networknt.oas.model.impl.ParameterImpl;
 import com.networknt.oas.model.impl.RequestBodyImpl;
 import com.networknt.oas.model.impl.SchemaImpl;
 import com.networknt.openapi.NormalisedPath;
@@ -129,28 +130,44 @@ public class RequestValidator {
         return null;
     }
 
-    private Status validateRequestParameters(final APIGatewayProxyRequestEvent requestEvent, final NormalisedPath requestPath, final OpenApiOperation openApiOperation) {
-        Status status = validatePathParameters(requestEvent, requestPath, openApiOperation);
-        if(status != null) return status;
-
-        status = validateQueryParameters(requestEvent, openApiOperation);
-        if(status != null) return status;
-
-        status = validateHeaderParameters(requestEvent, openApiOperation);
-        if(status != null) return status;
-
-        return null;
+    private record ParameterKey(String location, String name) {
+        static ParameterKey of(Parameter parameter) {
+            String name = parameter.getName();
+            if (ParameterType.is(parameter.getIn(), ParameterType.HEADER)) {
+                name = name.toLowerCase(Locale.ROOT);
+            }
+            return new ParameterKey(parameter.getIn(), name);
+        }
     }
 
-    private Status validatePathParameters(final APIGatewayProxyRequestEvent requestEvent, final NormalisedPath requestPath, final OpenApiOperation openApiOperation) {
-        ValidationResult result = validateDeserializedValues(requestEvent, openApiOperation.getOperation().getParameters(), ParameterType.PATH);
+    private Status validateRequestParameters(final APIGatewayProxyRequestEvent requestEvent, final NormalisedPath requestPath, final OpenApiOperation openApiOperation) {
+        // An operation replaces the entire path-item parameter with the same name and location.
+        Map<ParameterKey, Parameter> effective = new LinkedHashMap<>();
+        for (Parameter parameter : openApiOperation.getPathObject().getParameters()) {
+            effective.put(ParameterKey.of(parameter), parameter);
+        }
+        for (Parameter parameter : openApiOperation.getOperation().getParameters()) {
+            effective.put(ParameterKey.of(parameter), parameter);
+        }
+
+        Status status = validatePathParameters(requestEvent, requestPath, openApiOperation, effective.values());
+        if (status != null) return status;
+
+        status = validateQueryParameters(requestEvent, openApiOperation, effective.values());
+        if (status != null) return status;
+
+        return validateHeaderParameters(requestEvent, openApiOperation, effective.values());
+    }
+
+    private Status validatePathParameters(final APIGatewayProxyRequestEvent requestEvent, final NormalisedPath requestPath,
+                                          final OpenApiOperation openApiOperation, final Collection<Parameter> parameters) {
+        ValidationResult result = validateDeserializedValues(requestEvent, parameters, ParameterType.PATH);
 
         if (null!=result.getStatus() || result.getSkippedParameters().isEmpty()) {
             return result.getStatus();
         }
 
         // validate values that cannot be deserialized or do not need to be deserialized
-        Status status = null;
         for (int i = 0; i < openApiOperation.getPathString().parts().size(); i++) {
             if (!openApiOperation.getPathString().isParam(i)) {
                 continue;
@@ -159,26 +176,28 @@ public class RequestValidator {
             final String paramName = openApiOperation.getPathString().paramName(i);
             final Optional<Parameter> parameter = result.getSkippedParameters()
                     .stream()
-                    .filter(p -> p.getName().equalsIgnoreCase(paramName))
+                    .filter(p -> p.getName().equals(paramName))
                     .findFirst();
 
             if (parameter.isPresent()) {
                 String paramValue = requestPath.part(i); // If it can't be UTF-8 decoded, use directly.
                 try {
-                    paramValue = URLDecoder.decode(requestPath.part(i), "UTF-8");
+                    // URLDecoder reads a plus sign as a space, but it is a literal character in a path.
+                    paramValue = URLDecoder.decode(requestPath.part(i).replace("+", "%2B"), "UTF-8");
                 } catch (Exception e) {
                     LOG.info("Path parameter cannot be decoded, it will be used directly");
                 }
 
-                return schemaValidator.validate(new TextNode(paramValue), Overlay.toJson((SchemaImpl)(parameter.get().getSchema())), paramName);
+                Status status = validateParameterValue(paramValue, parameter.get());
+                if (status != null) return status;
             }
         }
-        return status;
+        return null;
     }
 
     private Status validateQueryParameters(final APIGatewayProxyRequestEvent requestEvent,
-                                           final OpenApiOperation openApiOperation) {
-        ValidationResult result = validateDeserializedValues(requestEvent, openApiOperation.getOperation().getParameters(), ParameterType.QUERY);
+                                           final OpenApiOperation openApiOperation, final Collection<Parameter> parameters) {
+        ValidationResult result = validateDeserializedValues(requestEvent, parameters, ParameterType.QUERY);
 
         if (null!=result.getStatus() || result.getSkippedParameters().isEmpty()) {
             return result.getStatus();
@@ -205,60 +224,23 @@ public class RequestValidator {
                 return new Status(VALIDATOR_REQUEST_PARAMETER_QUERY_MISSING, queryParameter.getName(), openApiOperation.getPathString().original());
             }
         } else {
-            return schemaValidator.validate(new TextNode(queryParameterValue), Overlay.toJson((SchemaImpl)queryParameter.getSchema()), queryParameter.getName());
+            return validateParameterValue(queryParameterValue, queryParameter);
         }
         return null;
     }
 
-    private Status validateHeaderParameters(final APIGatewayProxyRequestEvent requestEvent, final OpenApiOperation openApiOperation) {
-        // validate path level parameters for headers first.
-        Optional<Status> optional = validatePathLevelHeaders(requestEvent, openApiOperation);
-        if(optional.isPresent()) {
-            return optional.get();
-        } else {
-            // validate operation level parameter for headers second.
-            optional = validateOperationLevelHeaders(requestEvent, openApiOperation);
-            return optional.orElse(null);
-        }
-    }
-
-    private Optional<Status> validatePathLevelHeaders(final APIGatewayProxyRequestEvent requestEvent, final OpenApiOperation openApiOperation) {
-        // A matching operation header replaces both the path requirement and its schema.
-        Set<String> operationHeaders = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
-        for (Parameter parameter : openApiOperation.getOperation().getParameters()) {
-            if (ParameterType.is(parameter.getIn(), ParameterType.HEADER)) {
-                operationHeaders.add(parameter.getName());
-            }
-        }
-        List<Parameter> inheritedHeaders = openApiOperation.getPathObject().getParameters().stream()
-                .filter(p -> ParameterType.is(p.getIn(), ParameterType.HEADER))
-                .filter(p -> !operationHeaders.contains(p.getName()))
-                .toList();
-        ValidationResult result = validateDeserializedValues(requestEvent, inheritedHeaders, ParameterType.HEADER);
-
-        if (null!=result.getStatus() || result.getSkippedParameters().isEmpty()) {
-            return Optional.ofNullable(result.getStatus());
+    private Status validateHeaderParameters(final APIGatewayProxyRequestEvent requestEvent,
+                                            final OpenApiOperation openApiOperation, final Collection<Parameter> parameters) {
+        ValidationResult result = validateDeserializedValues(requestEvent, parameters, ParameterType.HEADER);
+        if (result.getStatus() != null || result.getSkippedParameters().isEmpty()) {
+            return result.getStatus();
         }
 
         return result.getSkippedParameters().stream()
                 .map(p -> validateHeader(requestEvent, openApiOperation, p))
-                .filter(s -> s != null)
-                .findFirst();
-    }
-
-
-
-    private Optional<Status> validateOperationLevelHeaders(final APIGatewayProxyRequestEvent requestEvent, final OpenApiOperation openApiOperation) {
-        ValidationResult result = validateDeserializedValues(requestEvent, openApiOperation.getOperation().getParameters(), ParameterType.HEADER);
-
-        if (null!=result.getStatus() || result.getSkippedParameters().isEmpty()) {
-            return Optional.ofNullable(result.getStatus());
-        }
-
-        return result.getSkippedParameters().stream()
-                .map(p -> validateHeader(requestEvent, openApiOperation, p))
-                .filter(s -> s != null)
-                .findFirst();
+                .filter(Objects::nonNull)
+                .findFirst()
+                .orElse(null);
     }
 
     private Status validateHeader(final APIGatewayProxyRequestEvent requestEvent,
@@ -271,11 +253,27 @@ public class RequestValidator {
                 return new Status(VALIDATOR_REQUEST_PARAMETER_HEADER_MISSING, headerParameter.getName(), openApiOperation.getPathString().original());
             }
         } else {
-            return headerParameter.getSchema() != null ? schemaValidator.validate(new TextNode(headerValue.get()), Overlay.toJson((SchemaImpl)headerParameter.getSchema()), headerParameter.getName()) : null;
+            return validateParameterValue(headerValue.get(), headerParameter);
         }
         return null;
     }
 
+
+    private Status validateParameterValue(final String value, final Parameter parameter) {
+        SchemaImpl model = (SchemaImpl) parameter.getSchema();
+        JsonNode schema = model == null ? null : Overlay.toJson(model);
+        if (schema == null || schema.isMissingNode()) {
+            // The parser also emits a missing node for unresolved refs and unsupported keywords.
+            JsonNode source = Overlay.getParsedJson((ParameterImpl) parameter);
+            if (source != null && source.isObject() && !source.has("schema")) return null;
+            // The model has followed any ref: an empty target is an empty object, a broken ref is a missing node.
+            JsonNode resolved = model == null ? null : Overlay.getParsedJson(model);
+            if (resolved != null && resolved.isObject() && resolved.isEmpty()) return null;
+            LOG.error("Unable to load schema for {} parameter {}", parameter.getIn(), parameter.getName());
+            return new Status(SchemaValidator.VALIDATOR_SCHEMA_INVALID_JSON, "Unable to load parameter schema");
+        }
+        return schemaValidator.validate(new TextNode(value), schema, parameter.getName());
+    }
 
     private ValidationResult validateDeserializedValues(final APIGatewayProxyRequestEvent requestEvent, final Collection<Parameter> parameters, final ParameterType type) {
         ValidationResult validationResult = new ValidationResult();
@@ -287,7 +285,7 @@ public class RequestValidator {
                     if (null==deserializedValue) {
                         validationResult.addSkipped(p);
                     }else {
-                        Status s = schemaValidator.validate(new TextNode(deserializedValue), Overlay.toJson((SchemaImpl)(p.getSchema())), p.getName());
+                        Status s = validateParameterValue(deserializedValue, p);
                         validationResult.addStatus(s);
                     }
                 });

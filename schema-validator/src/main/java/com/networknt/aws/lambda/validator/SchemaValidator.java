@@ -36,9 +36,12 @@ import com.networknt.status.Status;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 import static java.util.Objects.requireNonNull;
@@ -56,8 +59,11 @@ public class SchemaValidator {
     static final String VALIDATOR_SCHEMA_INVALID_JSON = "ERR11003";
     static final String VALIDATOR_SCHEMA = "ERR11004";
 
+    private enum Input { BODY, PARAMETER, QUERY }
+
     private final JsonNode jsonNode;
     private final JsonNode parameterComponents;
+    private final JsonNode queryComponents;
     private final boolean openApi30;
     private final PathType pathType;
     private final Map<ValidationProfile, SchemaRegistry> registries = new ConcurrentHashMap<>();
@@ -91,13 +97,17 @@ public class SchemaValidator {
             restoreSchemaMap(jsonNode.path("schemas"), source.path(COMPONENTS_FIELD).path("schemas"));
         }
         if (jsonNode != null) {
-            jsonNode.path("schemas").forEach(schema -> normalizeSchema(schema, false));
+            jsonNode.path("schemas").forEach(schema -> normalizeSchema(schema, Input.BODY));
         }
         if (jsonNode != null && jsonNode.path("schemas").findValue("const") != null) {
             parameterComponents = jsonNode.deepCopy();
-            parameterComponents.path("schemas").forEach(schema -> normalizeSchema(schema, true));
+            parameterComponents.path("schemas").forEach(schema -> normalizeSchema(schema, Input.PARAMETER));
         } else {
             parameterComponents = jsonNode;
+        }
+        queryComponents = parameterComponents == null ? null : parameterComponents.deepCopy();
+        if (queryComponents != null) {
+            queryComponents.path("schemas").forEach(schema -> normalizeSchema(schema, Input.QUERY));
         }
         this.pathType = PathType.JSON_POINTER;
     }
@@ -177,24 +187,33 @@ public class SchemaValidator {
      */
     public Status validate(final JsonNode value, final JsonNode schema, boolean typeLoose,
                            boolean nullableKeywordEnabled) {
-        return doValidate(value, schema, typeLoose, nullableKeywordEnabled, pathType, null);
+        return doValidate(value, schema, typeLoose ? Input.PARAMETER : Input.BODY,
+                nullableKeywordEnabled, pathType, null);
     }
 
     public Status validate(final JsonNode value, final JsonNode schema, String at) {
+        return validateParameter(value, schema, at, Input.PARAMETER);
+    }
+
+    Status validateQuery(JsonNode value, JsonNode schema, String at) {
+        return validateParameter(value, schema, at, Input.QUERY);
+    }
+
+    private Status validateParameter(JsonNode value, JsonNode schema, String at, Input input) {
         NodePath instanceLocation = new NodePath(pathType);
         if (at != null) {
             instanceLocation = instanceLocation.append(at);
         }
-        return doValidate(value, schema, true, false, pathType, instanceLocation);
+        return doValidate(value, schema, input, false, pathType, instanceLocation);
     }
 
     public Status validate(final JsonNode value, final JsonNode schema, NodePath instanceLocation) {
         PathType validationPathType = instanceLocation == null ? pathType : instanceLocation.getPathType();
-        return doValidate(value, schema, true, false, validationPathType, instanceLocation);
+        return doValidate(value, schema, Input.PARAMETER, false, validationPathType, instanceLocation);
     }
 
     // Visit only schemas. In property maps and literal values these names are data.
-    private void normalizeSchema(JsonNode schema, boolean parameter) {
+    private void normalizeSchema(JsonNode schema, Input input) {
         if (!(schema instanceof ObjectNode object)) return;
         // Embedded schemas use the validator's dialect and resolve local refs against the API.
         object.remove("id");
@@ -209,16 +228,87 @@ public class SchemaValidator {
             normalizeBound(object, "minimum", "exclusiveMinimum");
             normalizeBound(object, "maximum", "exclusiveMaximum");
         }
-        if (parameter) normalizeParameterConst(object);
+        if (input != Input.BODY) normalizeParameterConst(object);
         for (var field : object.properties()) {
             JsonNode child = field.getValue();
             switch (field.getKey()) {
                 case "properties", "patternProperties", "dependentSchemas", "$defs", "definitions",
-                        "allOf", "anyOf", "oneOf", "prefixItems" -> child.forEach(item -> normalizeSchema(item, parameter));
+                        "allOf", "anyOf", "oneOf", "prefixItems" -> child.forEach(item -> normalizeSchema(item, input));
                 case "items", "additionalProperties", "not", "propertyNames", "contains", "if", "then", "else",
-                        "unevaluatedProperties", "unevaluatedItems" -> normalizeSchema(child, parameter);
+                        "unevaluatedProperties", "unevaluatedItems" -> normalizeSchema(child, input);
             }
         }
+        if (input == Input.QUERY) requireSerializedArray(object);
+    }
+
+    // Loose typing lets a string match an array without checking its items.
+    // Guard only array alternatives competing with a scalar. Other arrays can
+    // still arrive as text, e.g. in a compact form object or a nested list.
+    private void requireSerializedArray(ObjectNode schema) {
+        for (String keyword : List.of("anyOf", "oneOf")) {
+            if (!(schema.get(keyword) instanceof ArrayNode choices)) continue;
+            boolean mixed = false;
+            for (JsonNode choice : choices) {
+                if (hasShape(choice, true, new HashSet<>())) {
+                    mixed = true;
+                    break;
+                }
+            }
+            if (!mixed) continue;
+            for (int i = 0; i < choices.size(); i++) {
+                JsonNode choice = choices.get(i);
+                if (!hasShape(choice, false, new HashSet<>()) || hasShape(choice, true, new HashSet<>())) continue;
+                // Wrap references locally so other uses of the component stay unchanged.
+                ObjectNode guarded = schema.objectNode();
+                guarded.putArray("allOf").add(choice);
+                guarded.putObject("not").put("type", "string");
+                choices.set(i, guarded);
+            }
+        }
+        JsonNode type = schema.path("type");
+        if (type.isArray() && hasScalarType(schema)) {
+            List<String> alternatives = new ArrayList<>();
+            type.forEach(item -> alternatives.add(item.asText()));
+            if (!alternatives.remove("array") || alternatives.contains("string")) return;
+            var choices = schema.withArray("allOf").addObject().putArray("anyOf");
+            choices.addObject().putObject("not").put("type", "string");
+            alternatives.forEach(name -> choices.addObject().put("type", name));
+        }
+    }
+
+    private boolean hasShape(JsonNode schema, boolean scalar, Set<String> visited) {
+        if (scalar ? hasScalarType(schema) : hasType(schema, "array") || schema.has("items")) return true;
+        String ref = schema.path("$ref").asText("");
+        if (jsonNode != null && ref.startsWith("#/components/schemas/") && visited.add(ref)
+                && hasShape(jsonNode.at(ref.substring("#/components".length())), scalar, visited)) return true;
+        for (String keyword : List.of("allOf", "anyOf", "oneOf")) {
+            for (JsonNode child : schema.path(keyword)) {
+                if (hasShape(child, scalar, visited)) return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasType(JsonNode schema, String name) {
+        JsonNode type = schema.path("type");
+        if (!type.isArray()) return name.equals(type.asText(""));
+        for (JsonNode item : type) if (name.equals(item.asText(""))) return true;
+        return false;
+    }
+
+    static boolean hasScalarType(JsonNode schema) {
+        if (schema == null) return false;
+        if (schema.has("type")) {
+            return hasType(schema, "string") || hasType(schema, "integer")
+                    || hasType(schema, "number") || hasType(schema, "boolean");
+        }
+        if (isScalar(schema.path("const"))) return true;
+        for (JsonNode value : schema.path("enum")) if (isScalar(value)) return true;
+        return false;
+    }
+
+    private static boolean isScalar(JsonNode value) {
+        return value.isString() || value.isNumber() || value.isBoolean();
     }
 
     // Parameter values arrive as text. The library coerces enum comparisons in loose
@@ -243,7 +333,7 @@ public class SchemaValidator {
         }
     }
 
-    private Status doValidate(final JsonNode value, final JsonNode schema, boolean typeLoose,
+    private Status doValidate(final JsonNode value, final JsonNode schema, Input input,
                               boolean nullableKeywordEnabled, PathType validationPathType,
                               NodePath instanceLocation) {
         requireNonNull(schema, "A schema is required");
@@ -252,12 +342,17 @@ public class SchemaValidator {
         try {
             JsonNode validationSchema = schema.deepCopy();
             // Request parameters opt into loose types. JSON bodies use strict types.
-            normalizeSchema(validationSchema, typeLoose);
-            JsonNode components = typeLoose ? parameterComponents : jsonNode;
+            normalizeSchema(validationSchema, input);
+            JsonNode components = switch (input) {
+                case BODY -> jsonNode;
+                case PARAMETER -> parameterComponents;
+                case QUERY -> queryComponents;
+            };
             if (components != null) {
                 ((ObjectNode)validationSchema).set(COMPONENTS_FIELD, components.deepCopy());
             }
-            Schema jsonSchema = getRegistry(typeLoose, nullableKeywordEnabled, validationPathType).getSchema(validationSchema);
+            Schema jsonSchema = getRegistry(input != Input.BODY, nullableKeywordEnabled, validationPathType)
+                    .getSchema(validationSchema);
             processingReport = jsonSchema.validate(value);
         } catch (Exception e) {
             LOG.error("Unable to validate the value against the OpenAPI schema", e);

@@ -181,12 +181,13 @@ public class RequestValidator {
             if (parameter.isPresent()) {
                 String paramValue = requestPath.part(i); // If it can't be UTF-8 decoded, use directly.
                 try {
-                    paramValue = URLDecoder.decode(requestPath.part(i), "UTF-8");
+                    // URLDecoder reads a plus sign as a space, but it is a literal character in a path.
+                    paramValue = URLDecoder.decode(requestPath.part(i).replace("+", "%2B"), "UTF-8");
                 } catch (Exception e) {
                     LOG.info("Path parameter cannot be decoded, it will be used directly");
                 }
 
-                Status status = schemaValidator.validate(new StringNode(paramValue), Overlay.toJson((SchemaImpl)(parameter.get().getSchema())), paramName);
+                Status status = validateParameterValue(paramValue, parameter.get());
                 if (status != null) return status;
             }
         }
@@ -222,7 +223,7 @@ public class RequestValidator {
                 return new Status(VALIDATOR_REQUEST_PARAMETER_QUERY_MISSING, queryParameter.getName(), openApiOperation.getPathString().original());
             }
         } else {
-            return schemaValidator.validate(new StringNode(queryParameterValue), Overlay.toJson((SchemaImpl)queryParameter.getSchema()), queryParameter.getName());
+            return validateParameterValue(queryParameterValue, queryParameter);
         }
         return null;
     }
@@ -251,11 +252,18 @@ public class RequestValidator {
                 return new Status(VALIDATOR_REQUEST_PARAMETER_HEADER_MISSING, headerParameter.getName(), openApiOperation.getPathString().original());
             }
         } else {
-            return headerParameter.getSchema() != null ? schemaValidator.validate(new StringNode(headerValue.get()), Overlay.toJson((SchemaImpl)headerParameter.getSchema()), headerParameter.getName()) : null;
+            return validateParameterValue(headerValue.get(), headerParameter);
         }
         return null;
     }
 
+
+    private Status validateParameterValue(final String value, final Parameter parameter) {
+        final JsonNode schema = parameter.getSchema() == null ? null : Overlay.toJson((SchemaImpl)parameter.getSchema());
+        // An empty schema, or a parameter that uses content instead, has no schema constraints to check.
+        if (schema == null || schema.isMissingNode()) return null;
+        return schemaValidator.validate(new StringNode(value), schema, parameter.getName());
+    }
 
     private ValidationResult validateDeserializedValues(final APIGatewayProxyRequestEvent requestEvent, final Collection<Parameter> parameters, final ParameterType type) {
         ValidationResult validationResult = new ValidationResult();
@@ -267,7 +275,7 @@ public class RequestValidator {
                     if (null==deserializedValue) {
                         validationResult.addSkipped(p);
                     }else {
-                        Status s = schemaValidator.validate(new StringNode(deserializedValue), Overlay.toJson((SchemaImpl)(p.getSchema())), p.getName());
+                        Status s = validateParameterValue(deserializedValue, p);
                         validationResult.addStatus(s);
                     }
                 });

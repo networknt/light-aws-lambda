@@ -36,7 +36,8 @@ class ParameterInheritanceTest {
                             Map<String, String> pathValues, Map<String, String> headers, String requestPath) throws Exception {
         var spec = (OpenApi3) new OpenApiParser().parse("""
                 {"openapi":"3.0.3","info":{"title":"inheritance","version":"1"},
-                 "components":{"schemas":{"Pet":{"type":"object"}}},
+                 "components":{"schemas":{"Pet":{"type":"object"},"Any":{},
+                 "Alias":{"$ref":"#/components/schemas/Any"},"Broken":{"$ref":"#/components/schemas/Unknown"}}},
                  "paths":{"%s":{"parameters":[
                  {"in":"path","name":"store","required":true,"schema":{"type":"string"}},%s],"get":{"parameters":[%s],
                  "responses":{"200":{"description":"OK"}}}}}}
@@ -130,6 +131,27 @@ class ParameterInheritanceTest {
         assertInvalidSchema("""
                 {"$ref":"#/components/schemas/Unknown"}
                 """);
+    }
+
+    @Test
+    void brokenSchemaReferenceBehindAnAliasFailsValidation() throws Exception {
+        assertInvalidSchema("""
+                {"$ref":"#/components/schemas/Broken"}
+                """);
+    }
+
+    @Test
+    void referenceToAnEmptySchemaAcceptsAnyValue() throws Exception {
+        for (String name : new String[]{"Any", "Alias"}) {
+            String schema = "\"schema\":{\"$ref\":\"#/components/schemas/%s\"}".formatted(name);
+            String parameters = """
+                    {"in":"path","name":"petId","required":true,%1$s},
+                    {"in":"query","name":"filter","required":true,%1$s},
+                    {"in":"header","name":"X-Filter","required":true,%1$s}
+                    """.formatted(schema);
+            assertNull(validate(parameters, "", Map.of("filter", "any"), null, Map.of("x-filter", "any"),
+                    "/stores/main/pets/dog"), name);
+        }
     }
 
     @Test

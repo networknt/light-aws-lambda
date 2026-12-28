@@ -38,7 +38,8 @@ import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
 import java.util.EnumSet;
-import java.util.HashSet;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -292,26 +293,34 @@ public class SchemaValidator {
 
     enum Shape { SCALAR, ARRAY, OBJECT }
 
-    boolean acceptsQueryArray(JsonNode schema, JsonNode value, String name) {
-        return queryShapes(schema).contains(Shape.ARRAY) && validateQuery(value, schema, name) == null;
+    private Set<Shape> queryShapes(JsonNode schema) {
+        return collectShapes(schema, Collections.newSetFromMap(new IdentityHashMap<>()));
     }
 
-    Set<Shape> queryShapes(JsonNode schema) {
+    // Keep the branches for descending into child schemas. Only follow
+    // references and composition at this level, never recursive properties.
+    Set<Shape> collectShapes(JsonNode schema, Set<JsonNode> branches) {
         Set<Shape> shapes = EnumSet.noneOf(Shape.class);
-        collectShapes(schema, shapes, new HashSet<>());
+        collectShapes(schema, shapes, branches);
         return shapes;
     }
 
-    private void collectShapes(JsonNode schema, Set<Shape> shapes, Set<String> visited) {
+    private void collectShapes(JsonNode schema, Set<Shape> shapes, Set<JsonNode> branches) {
+        if (!branches.add(schema)) return;
         if (hasScalarType(schema)) shapes.add(Shape.SCALAR);
         if (hasType(schema, "array") || schema.has("items")) shapes.add(Shape.ARRAY);
-        if (hasType(schema, "object") || schema.has("properties")) shapes.add(Shape.OBJECT);
+        if (hasType(schema, "object") || schema.has("properties") || schema.has("required")
+                || schema.has("additionalProperties") || schema.has("patternProperties")) shapes.add(Shape.OBJECT);
         String ref = schema.path("$ref").asText("");
-        if (jsonNode != null && ref.startsWith("#/components/schemas/") && visited.add(ref)) {
-            collectShapes(jsonNode.at(ref.substring("#/components".length())), shapes, visited);
+        if (jsonNode != null && ref.startsWith("#/components/schemas/")) {
+            collectShapes(jsonNode.at(ref.substring("#/components".length())), shapes, branches);
         }
         for (String keyword : List.of("allOf", "anyOf", "oneOf")) {
-            for (JsonNode child : schema.path(keyword)) collectShapes(child, shapes, visited);
+            for (JsonNode child : schema.path(keyword)) {
+                if (!"allOf".equals(keyword) && (child.isObject() && child.isEmpty()
+                        || child.isBoolean() && child.asBoolean())) shapes.add(Shape.OBJECT);
+                collectShapes(child, shapes, branches);
+            }
         }
     }
 

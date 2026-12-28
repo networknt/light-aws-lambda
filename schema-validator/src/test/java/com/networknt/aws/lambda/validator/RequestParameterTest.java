@@ -769,4 +769,84 @@ class RequestParameterTest {
                 """;
         error("ERR11004", validate(scalar, "", repeated("f[a][5]", "1", "2")));
     }
+
+    @Test
+    void patternRowsFollowItemsPropertiesAdditionalPropertiesAndNestedPatterns() throws Exception {
+        for (String fields : List.of(
+                "\"properties\":{\"t\":{\"$ref\":\"#/components/schemas/Ids\"}}",
+                "\"additionalProperties\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"}},\"properties\":{\"n\":{\"type\":\"string\"}}",
+                "\"patternProperties\":{\"^t\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"}}}")) {
+            String parameter = """
+                    {"in":"query","name":"f","style":"deepObject","schema":{"type":"object",
+                     "patternProperties":{"^x":{"type":"array","items":{"type":"object","required":["n","t"],%s}}}}}
+                    """.formatted(fields);
+            var event = new APIGatewayProxyRequestEvent();
+            assertNull(validate("3.1.0", "", parameter, event.withMultiValueQueryStringParameters(
+                    Map.of("f[x1][][n]", List.of("x"), "f[x1][][t]", List.of("1", "2")))), fields);
+            error("ERR11004", validate("3.1.0", parameter, "", event.withMultiValueQueryStringParameters(
+                    Map.of("f[x1][][n]", List.of("x"), "f[x1][][t]", List.of("bad", "2")))));
+        }
+    }
+
+    @Test
+    void untypedPropertyDoesNotOverrideScalarPatternChoice() throws Exception {
+        String parameter = """
+                {"in":"query","name":"f","style":"deepObject","schema":{"type":"object",
+                 "properties":{"x1":{"description":"selector"}},"patternProperties":{"^x":{"anyOf":[
+                 {"enum":["all"]},{"$ref":"#/components/schemas/Ids"}]}}}}
+                """;
+        assertNull(validate("3.1.0", parameter, "", query("f[x1]", "all")));
+        assertNull(validate("3.1.0", "", parameter, query("f[x1]", "5")));
+        error("ERR11004", validate("3.1.0", parameter, "", query("f[x1]", "bad")));
+    }
+
+    @Test
+    void patternArrayAlternativesAllowUntypedObjects() throws Exception {
+        for (String choice : List.of("{\"required\":[\"k\"]}", "{}", "true")) {
+            String parameter = """
+                    {"in":"query","name":"f","style":"deepObject","schema":{"type":"object",
+                     "patternProperties":{"^x":{"anyOf":[{"type":"array","items":{"type":"integer"}},%s]}}}}
+                    """.formatted(choice);
+            assertNull(validate("3.1.0", parameter, "", query("f[x1][k]", "v")), choice);
+            if (choice.contains("required")) {
+                error("ERR11004", validate("3.1.0", "", parameter, query("f[x1][other]", "v")));
+            }
+        }
+    }
+
+    @Test
+    void booleanPatternsRespectDeclaredAlternatives() throws Exception {
+        String parameter = """
+                {"in":"query","name":"f","style":"deepObject","schema":{"type":"object",
+                 "properties":{"x1":{"anyOf":[{"enum":["all"]},{"$ref":"#/components/schemas/Ids"}]}},
+                 "patternProperties":{"^x":true}}}
+                """;
+        assertNull(validate("3.1.0", parameter, "", query("f[x1]", "all")));
+        error("ERR11004", validate("3.1.0", parameter.replace("true", "false"), "", query("f[x1]", "all")));
+    }
+
+    @Test
+    void singleAndNestedNumericKeysUseMapValueSchemas() throws Exception {
+        String parameter = """
+                {"in":"query","name":"f","style":"deepObject","schema":{"type":"object","properties":{
+                 "a":{"anyOf":[{"type":"array","items":{"type":"integer"}},
+                 {"type":"object","additionalProperties":%s}]}}}}
+                """;
+        String choice = """
+                {"anyOf":[{"type":"integer"},{"type":"array","items":{"type":"string","enum":["abc"]}}]}
+                """;
+        String direct = parameter.formatted(choice);
+        assertNull(validate(direct, "", query("f[a][5]", "abc")));
+        assertNull(validate(direct, "", query("f[a][5]", "3")));
+        error("ERR11004", validate(direct, "", query("f[a][5]", "bad")));
+        String keyword = parameter.formatted("""
+                {"anyOf":[{"enum":["all"]},{"$ref":"#/components/schemas/Ids"}]}
+                """);
+        assertNull(validate(keyword, "", query("f[a][5]", "all")));
+        assertNull(validate(keyword, "", query("f[a][5]", "3")));
+        error("ERR11004", validate(keyword, "", query("f[a][5]", "bad")));
+        String nested = parameter.formatted("{\"type\":\"object\",\"properties\":{\"t\":" + choice + "}}");
+        assertNull(validate("", nested, query("f[a][5][t]", "abc")));
+        error("ERR11004", validate("", nested, query("f[a][5][t]", "bad")));
+    }
 }

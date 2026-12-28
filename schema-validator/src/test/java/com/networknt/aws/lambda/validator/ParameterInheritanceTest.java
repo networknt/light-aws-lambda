@@ -232,10 +232,34 @@ class ParameterInheritanceTest {
     }
 
     @Test
-    void nonEmptySchemaWithOnlyDroppedKeywordsFailsValidation() throws Exception {
-        assertInvalidSchema("""
-                {"const":"east"}
-                """);
+    void parameterConstIsEnforcedWithOrWithoutType() throws Exception {
+        for (String schema : new String[]{"{\"const\":\"east\"}", "{\"type\":\"string\",\"const\":\"east\"}"}) {
+            String parameters = PATH_PARAMETERS + """
+                    ,{"in":"query","name":"tenant","schema":%s}
+                    """.formatted(schema);
+            assertNull(validate(parameters, "", Map.of("tenant", "east"), Map.of("petId", "cat")));
+            Status status = validate(parameters, "", Map.of("tenant", "west"), Map.of("petId", "cat"));
+            assertEquals(SchemaValidator.VALIDATOR_SCHEMA, status.getCode());
+        }
+    }
+
+    @Test
+    void headerParametersEnforceNumericExclusiveBounds() throws Exception {
+        String parameters = PATH_PARAMETERS + """
+                ,{"in":"header","name":"count","schema":{"type":"integer","exclusiveMinimum":0}}
+                """;
+        assertNull(validate(parameters, "", null, Map.of("petId", "cat"), Map.of("count", "1"), ROUTE));
+        Status status = validate(parameters, "", null, Map.of("petId", "cat"), Map.of("count", "0"), ROUTE);
+        assertNotNull(status);
+        assertEquals(SchemaValidator.VALIDATOR_SCHEMA, status.getCode());
+    }
+
+    @Test
+    void emptySchemaInParameterAllOfAcceptsValues() throws Exception {
+        String parameters = PATH_PARAMETERS + """
+                ,{"in":"query","name":"tenant","schema":{"allOf":[{}]}}
+                """;
+        assertNull(validate(parameters, "", Map.of("tenant", "east"), Map.of("petId", "cat")));
     }
 
     private void assertInvalidSchema(String schema) throws Exception {

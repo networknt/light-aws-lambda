@@ -12,6 +12,7 @@ import org.junit.jupiter.api.Test;
 import java.nio.file.Path;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 
 class EmptyBodySchemaTest {
@@ -132,5 +133,84 @@ class EmptyBodySchemaTest {
                 """;
         assertNull(validate("", media, "\"ok\""));
         assertEquals("ERR11004", validate("", media, "\"wrong\"").getCode());
+    }
+
+    private void checkConstraint(String schema, String valid, String invalid) throws Exception {
+        String media = "{\"schema\":" + schema + "}";
+        assertNull(validate("", media, valid), schema);
+        Status status = validate("", media, invalid);
+        assertNotNull(status, schema);
+        assertEquals("ERR11004", status.getCode(), schema);
+    }
+
+    @Test
+    void restoresItemsConstraint() throws Exception {
+        checkConstraint("""
+                {"type":"array","items":{"const":"ok"}}
+                """, "[\"ok\"]", "[\"bad\"]");
+    }
+
+    @Test
+    void restoresAdditionalPropertiesConstraint() throws Exception {
+        checkConstraint("""
+                {"type":"object","additionalProperties":{"const":"ok"}}
+                """, "{\"key\":\"ok\"}", "{\"key\":\"bad\"}");
+    }
+
+    @Test
+    void restoresNegatedConstraint() throws Exception {
+        checkConstraint("""
+                {"type":"string","not":{"const":"bad"}}
+                """, "\"ok\"", "\"bad\"");
+    }
+
+    @Test
+    void restoresPatternProperties() throws Exception {
+        checkConstraint("""
+                {"type":"object","patternProperties":{"^x":{"type":"integer"}}}
+                """, "{\"x\":1,\"y\":\"ok\"}", "{\"x\":\"bad\"}");
+    }
+
+    @Test
+    void restoredSchemasAlsoUseOpenApi30Bounds() throws Exception {
+        checkConstraint("""
+                {"type":"object","patternProperties":{"^x":{"minimum":0,"exclusiveMinimum":true}}}
+                """, "{\"x\":1}", "{\"x\":0}");
+    }
+
+    @Test
+    void propertiesNamedLikeKeywordsRemainProperties() throws Exception {
+        checkConstraint("""
+                {"type":"object","properties":{"const":{"const":"ok"},"not":{"type":"integer"}}}
+                """, "{\"const\":\"ok\",\"not\":1}", "{\"const\":\"bad\"}");
+    }
+
+    @Test
+    void restoresPropertyNames() throws Exception {
+        checkConstraint("""
+                {"type":"object","propertyNames":{"maxLength":1}}
+                """, "{\"x\":1}", "{\"long\":1}");
+    }
+
+    @Test
+    void restoresNumericExclusiveBounds() throws Exception {
+        checkConstraint("""
+                {"type":"integer","exclusiveMinimum":0}
+                """, "1", "0");
+        checkConstraint("""
+                {"type":"integer","exclusiveMaximum":0}
+                """, "-1", "0");
+    }
+
+    @Test
+    void restoresKeywordsInComponentSchemas() throws Exception {
+        String components = """
+                "components":{"schemas":{"List":{"type":"array","items":{"const":"ok"}}}},
+                """;
+        String media = """
+                {"schema":{"type":"object","properties":{"values":{"$ref":"#/components/schemas/List"}}}}
+                """;
+        assertNull(validate(components, media, "{\"values\":[\"ok\"]}"));
+        assertEquals("ERR11004", validate(components, media, "{\"values\":[\"bad\"]}").getCode());
     }
 }

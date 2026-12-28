@@ -613,4 +613,19 @@ class RequestParameterTest {
             }
         }
     }
+
+    @Test
+    void undeclaredBracketedListDoesNotCreateAnonymousRows() throws Exception {
+        String parameter = """
+                {"in":"query","name":"f","style":"deepObject","schema":{"type":"object","properties":{
+                 "a":{"type":"array","items":{"type":"object","required":["n"],"additionalProperties":true,
+                 "properties":{"n":{"type":"string","enum":["x"]}}}}}}}
+                """;
+        var event = new APIGatewayProxyRequestEvent().withMultiValueQueryStringParameters(Map.of(
+                "f[a][][n]", List.of("x"), "f[a][][z][]", List.of("1", "2")));
+        assertNull(validate("", parameter, event));
+        error("ERR11004", validate(parameter.replace("true", "false"), "", event));
+        error("ERR11004", validate(parameter, "", event.withMultiValueQueryStringParameters(Map.of(
+                "f[a][][n]", List.of("bad"), "f[a][][z][]", List.of("1", "2")))));
+    }
 }

@@ -20,7 +20,8 @@ import com.networknt.utility.StringUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.net.URLDecoder;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
 
@@ -171,10 +172,11 @@ public class RequestValidator {
             for (int i = 0; i < template.parts().size() && i < requestPath.parts().size(); i++) {
                 if (!template.isParam(i) || !name.equals(template.paramName(i))) continue;
 
-                // A named copy of the route segment has the same encoding as the fallback.
-                // A distinct named value may already be decoded, including a literal "%20".
+                // lambda-invoker forwards already-decoded Undertow values without a request context.
                 String segment = requestPath.part(i);
-                if (value == null || value.equals(segment)) {
+                if (value == null) value = segment;
+                // A distinct named value may already be decoded even on Gateway events.
+                if (requestEvent.getRequestContext() != null && value.equals(segment)) {
                     value = decodePathSegment(segment);
                 }
                 break;
@@ -189,11 +191,27 @@ public class RequestValidator {
 
     private static String decodePathSegment(String segment) {
         if (segment.indexOf('%') < 0) return segment;
+
+        // Decode each run of escaped bytes strictly. Literal text (including '+') stays intact.
+        var decoder = StandardCharsets.UTF_8.newDecoder();
+        var bytes = ByteBuffer.allocate(segment.length() / 3);
+        var decoded = new StringBuilder(segment.length());
         try {
-            // URLDecoder uses form encoding, but a plus in a path is literal.
-            return URLDecoder.decode(segment.replace("+", "%2B"), StandardCharsets.UTF_8);
-        } catch (IllegalArgumentException e) {
-            LOG.info("Path parameter cannot be decoded, it will be used directly");
+            for (int i = 0; i < segment.length();) {
+                if (segment.charAt(i) != '%') {
+                    decoded.append(segment.charAt(i++));
+                    continue;
+                }
+                bytes.clear();
+                do {
+                    if (segment.length() - i < 3) return segment;
+                    bytes.put((byte) HexFormat.fromHexDigits(segment, i + 1, i + 3));
+                    i += 3;
+                } while (i < segment.length() && segment.charAt(i) == '%');
+                decoded.append(decoder.decode(bytes.flip()));
+            }
+            return decoded.toString();
+        } catch (IllegalArgumentException | CharacterCodingException e) {
             return segment;
         }
     }

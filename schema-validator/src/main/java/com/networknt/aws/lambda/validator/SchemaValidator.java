@@ -57,6 +57,7 @@ public class SchemaValidator {
     static final String VALIDATOR_SCHEMA = "ERR11004";
 
     private final JsonNode jsonNode;
+    private final JsonNode parameterComponents;
     private final boolean openApi30;
     private final PathType pathType;
     private final Map<ValidationProfile, SchemaRegistry> registries = new ConcurrentHashMap<>();
@@ -89,8 +90,14 @@ public class SchemaValidator {
         if (jsonNode != null && source != null) {
             restoreSchemaMap(jsonNode.path("schemas"), source.path(COMPONENTS_FIELD).path("schemas"));
         }
-        if (openApi30 && jsonNode != null) {
-            jsonNode.path("schemas").forEach(SchemaValidator::normalizeBounds);
+        if (jsonNode != null) {
+            jsonNode.path("schemas").forEach(schema -> normalizeSchema(schema, false));
+        }
+        if (jsonNode != null && jsonNode.path("schemas").findValue("const") != null) {
+            parameterComponents = jsonNode.deepCopy();
+            parameterComponents.path("schemas").forEach(schema -> normalizeSchema(schema, true));
+        } else {
+            parameterComponents = jsonNode;
         }
         this.pathType = PathType.JSON_POINTER;
     }
@@ -186,21 +193,42 @@ public class SchemaValidator {
         return doValidate(value, schema, true, false, validationPathType, instanceLocation);
     }
 
-    // OpenAPI 3.0 uses boolean modifiers. Draft 2020-12 expects the limit itself.
-    // Visit only schema positions, never literal objects in enum, const, default or examples.
-    private static void normalizeBounds(JsonNode schema) {
+    // Visit only schemas. In property maps and literal values these names are data.
+    private void normalizeSchema(JsonNode schema, boolean parameter) {
         if (!(schema instanceof ObjectNode object)) return;
-        normalizeBound(object, "minimum", "exclusiveMinimum");
-        normalizeBound(object, "maximum", "exclusiveMaximum");
+        // Embedded schemas use the validator's dialect and resolve local refs against the API.
+        object.remove("id");
+        object.remove("$id");
+        object.remove("$schema");
+        if (openApi30) {
+            if (object.has("$ref")) {
+                // A 3.0 Reference Object ignores siblings, including any restored from source.
+                object.retain("$ref");
+                return;
+            }
+            normalizeBound(object, "minimum", "exclusiveMinimum");
+            normalizeBound(object, "maximum", "exclusiveMaximum");
+        }
+        if (parameter) normalizeParameterConst(object);
         for (var field : object.properties()) {
             JsonNode child = field.getValue();
             switch (field.getKey()) {
                 case "properties", "patternProperties", "dependentSchemas", "$defs", "definitions",
-                        "allOf", "anyOf", "oneOf", "prefixItems" -> child.forEach(SchemaValidator::normalizeBounds);
+                        "allOf", "anyOf", "oneOf", "prefixItems" -> child.forEach(item -> normalizeSchema(item, parameter));
                 case "items", "additionalProperties", "not", "propertyNames", "contains", "if", "then", "else",
-                        "unevaluatedProperties", "unevaluatedItems" -> normalizeBounds(child);
+                        "unevaluatedProperties", "unevaluatedItems" -> normalizeSchema(child, parameter);
             }
         }
+    }
+
+    // Parameter values arrive as text. The library coerces enum comparisons in loose
+    // mode but compares const strictly. Keep any existing enum as a separate constraint.
+    private static void normalizeParameterConst(ObjectNode schema) {
+        JsonNode value = schema.get("const");
+        if (value == null || !(value.isNumber() || value.isBoolean())) return;
+        ObjectNode constraint = schema.has("enum") ? schema.withArray("allOf").addObject() : schema;
+        constraint.putArray("enum").add(value);
+        schema.remove("const");
     }
 
     private static void normalizeBound(ObjectNode schema, String bound, String exclusive) {
@@ -223,9 +251,11 @@ public class SchemaValidator {
         List<Error> processingReport = null;
         try {
             JsonNode validationSchema = schema.deepCopy();
-            if (openApi30) normalizeBounds(validationSchema);
-            if(jsonNode != null) {
-                ((ObjectNode)validationSchema).set(COMPONENTS_FIELD, jsonNode.deepCopy());
+            // Request parameters opt into loose types. JSON bodies use strict types.
+            normalizeSchema(validationSchema, typeLoose);
+            JsonNode components = typeLoose ? parameterComponents : jsonNode;
+            if (components != null) {
+                ((ObjectNode)validationSchema).set(COMPONENTS_FIELD, components.deepCopy());
             }
             Schema jsonSchema = getRegistry(typeLoose, nullableKeywordEnabled, validationPathType).getSchema(validationSchema);
             processingReport = jsonSchema.validate(value);

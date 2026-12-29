@@ -311,4 +311,57 @@ class ParameterValueTest {
         error("ERR11004", f.check(singleHeader("bad")));
         error("ERR11004", f.check(event("header", "1", "bad")));
     }
+
+    @Test
+    void compactObjectHeadersKeepEmptyValuesInPosition() throws Exception {
+        var f = fixture("header", """
+                "schema":{"type":"object","required":["role"],
+                 "properties":{"role":{"type":"string"},"n":{"type":"integer"}}}
+                """, "");
+        assertNull(f.check(singleHeader("role,,n,1")));
+        assertNull(f.check(singleHeader("role,")));
+        assertNull(f.check(singleHeader("role,admin,n,1,")));
+        assertNull(f.check(event("header", "role,", "n,1")));
+        assertNull(f.check(event("header", "role,admin,", "n,1")));
+        error("ERR11004", f.check(singleHeader("role,,n")));
+        error("ERR11004", f.check(singleHeader("role,,n,bad")));
+        error("ERR11004", f.check(singleHeader("role,admin,,1")));
+    }
+
+    @Test
+    void objectHeaderArrayFieldsCheckItemsAndLength() throws Exception {
+        for (boolean explode : List.of(false, true)) {
+            String definition = """
+                    "explode":%s,"schema":{"type":"object","required":["ids"],"properties":{
+                     "ids":{"type":"array","minItems":1,"items":{"type":"integer"}}}}
+                    """.formatted(explode);
+            String prefix = explode ? "ids=" : "ids,";
+            var f = fixture("header", definition, "");
+            assertNull(f.check(singleHeader(prefix + "1")));
+            error("ERR11004", f.check(singleHeader(prefix + "bad")));
+            var two = fixture("header", definition.replace("Items\":1", "Items\":2"), "");
+            error("ERR11004", two.check(singleHeader(prefix + "1")));
+        }
+    }
+
+    @Test
+    void blankHeaderLinesDoNotHideAScalarAlternative() throws Exception {
+        var f = fixture("header", """
+                "schema":{"oneOf":[{"enum":["all"]},{"type":"array","items":{"type":"integer"}}]}
+                """, "");
+        assertNull(f.check(event("header", "all", "")));
+        assertNull(f.check(event("header", " \t", "all").withHeaders(null)));
+        error("ERR11004", f.check(event("header", "", "bad")));
+        error("ERR11004", f.check(event("header", "all", "1")));
+    }
+
+    @Test
+    void malformedObjectFallbackKeepsTheArrayDiagnostic() throws Exception {
+        var f = fixture("header", """
+                "schema":{"anyOf":[{"type":"array","items":{"type":"integer"}},{"type":"object"}]}
+                """, "");
+        var status = f.check(singleHeader("bad"));
+        error("ERR11004", status);
+        assertFalse(status.getDescription().contains("Invalid header serialization"));
+    }
 }

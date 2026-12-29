@@ -238,7 +238,8 @@ public class RequestValidator {
                     status = validateSimple(List.of(value), check, shape, encoded);
                 } else if ("label".equals(style) || "matrix".equals(style)) {
                     // The invoker preserves matrix syntax from the raw URI, including escaped delimiters.
-                    boolean rawMatrix = invokerValue && "matrix".equals(style) && value.startsWith(";");
+                    boolean rawMatrix = requestEvent.getRequestContext() == null
+                            && "matrix".equals(style) && value.startsWith(";");
                     status = validateStyledPath(value, check, shape, encoded || rawMatrix, invokerValue);
                 } else {
                     status = check.validate(encoded ? decodePathSegment(value) : value);

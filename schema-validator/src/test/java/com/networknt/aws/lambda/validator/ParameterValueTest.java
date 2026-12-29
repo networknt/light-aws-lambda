@@ -435,4 +435,53 @@ class ParameterValueTest {
         error("ERR11004", validator.validateRequest(f.route(), request, f.operation()));
         assertEquals(5, schema.preparations);
     }
+
+    @Test
+    void trimmedAndJoinedHeaderCopiesDoNotChangeValidation() throws Exception {
+        var array = fixture("header", """
+                "schema":{"type":"array","minItems":2,"items":{"type":"integer"}}
+                """, "");
+        var values = event("header", "1", " 2");
+        assertNull(array.check(values.withHeaders(Map.of("TAG", "2"))));
+        assertNull(array.check(values.withHeaders(Map.of("TAG", " 1\t"))));
+        error("ERR11004", array.check(values.withHeaders(Map.of("TAG", " 9 "))));
+        var scalar = fixture("header", "\"schema\":" + NUMBER, "");
+        var repeated = event("header", "1", "2");
+        for (String joined : List.of("1,2", " 1, 2 ", "1,\t2")) {
+            assertNull(scalar.check(repeated.withHeaders(Map.of("TAG", joined))));
+        }
+        for (String distinct : List.of("1,bad", "2,1", "1,2,", "1,,2", "1,2,3")) {
+            error("ERR11004", scalar.check(repeated.withHeaders(Map.of("tag", distinct))));
+        }
+        error("ERR11004", scalar.check(event("header", "1", "bad").withHeaders(Map.of("tag", "1,bad"))));
+    }
+
+    @Test
+    void propertyAndScalarChoiceChecksAreSharedWithinOneRequest() throws Exception {
+        class CountingValidator extends SchemaValidator {
+            int preparations;
+
+            @Override
+            Function<JsonNode, Status> prepareParameter(JsonNode schema, String name, boolean collections) {
+                preparations++;
+                return super.prepareParameter(schema, name, collections);
+            }
+        }
+        var schema = new CountingValidator();
+        var validator = new RequestValidator(schema, ValidatorConfig.load());
+        String object = """
+                "schema":{"type":"object","additionalProperties":{"anyOf":[
+                 {"type":"integer"},{"type":"array","items":{"type":"integer"}}]}}
+                """;
+        var f = fixture("query", "\"explode\":false," + object, "{\"in\":\"header\",\"name\":\"Tag\"," + object + "}");
+        var pairs = new java.util.StringJoiner(",");
+        for (int i = 0; i < 100; i++) pairs.add("k" + i).add("1");
+        var request = event("query", pairs.toString()).withHeaders(Map.of("tag", pairs.toString()));
+        assertNull(validator.validateRequest(f.route(), request, f.operation()));
+        // Two parameter checks, one shared property and its scalar branch.
+        assertEquals(4, schema.preparations);
+        request.setHeaders(Map.of("tag", pairs.add("last").add("bad").toString()));
+        error("ERR11004", validator.validateRequest(f.route(), request, f.operation()));
+        assertEquals(8, schema.preparations);
+    }
 }

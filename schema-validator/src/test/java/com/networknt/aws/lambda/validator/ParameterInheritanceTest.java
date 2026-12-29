@@ -441,4 +441,93 @@ class ParameterInheritanceTest {
             assertEquals("ERR11004", pathValue(parameter, prefix + "1,bad", null).getCode());
         }
     }
+
+    @Test
+    void compactLabelAcceptsLegacyDotsAfterTryingCommas() throws Exception {
+        String colors = """
+                "style":"label","schema":{"type":"array","minItems":3,"maxItems":3,
+                "items":{"enum":["blue","black","brown"]}}
+                """;
+        assertNull(pathValue(colors, ".blue.black.brown", null));
+        assertNull(pathValue(colors, ".blue,black,brown", null));
+        assertEquals("ERR11004", pathValue(colors, ".blue.bad.brown", null).getCode());
+        assertEquals("ERR11004", pathValue(colors, ".blue%2Eblack.brown", null).getCode());
+        String number = """
+                "style":"label","schema":{"type":"array","maxItems":1,"items":{"type":"number"}}
+                """;
+        assertNull(pathValue(number, ".1.5", null));
+    }
+
+    @Test
+    void matrixValuesFromInvokerHaveNoPrefix() throws Exception {
+        String definition = """
+                "style":"matrix","schema":{"type":"array","items":{"type":"integer"}}
+                """;
+        String parameter = "{\"in\":\"path\",\"name\":\"petId\",\"required\":true," + definition + "}";
+        assertNull(validate(parameter, "", null, Map.of("petId", "1,2"), null, "/stores/main/pets/", null));
+        assertNull(validate(parameter, "", null, Map.of("petId", "1"), null, "/stores/main/pets/", null));
+        assertEquals("ERR11004", validate(parameter, "", null, Map.of("petId", "1,bad"), null,
+                "/stores/main/pets/", null).getCode());
+        assertEquals("ERR11004", pathValue(definition, "1,2", "1,2").getCode());
+
+        String exploded = parameter.replace("\"style\"", "\"explode\":true,\"style\"");
+        assertNull(validate(exploded, "", null, Map.of("petId", "1"), null, "/stores/main/pets/", null));
+        assertEquals("ERR11004", validate(exploded, "", null, Map.of("petId", "bad"), null,
+                "/stores/main/pets/", null).getCode());
+    }
+
+    @Test
+    void explodedLabelTriesDottedScalarBeforeSplitting() throws Exception {
+        String definition = """
+                "style":"label","explode":true,"schema":{"oneOf":[
+                {"enum":["v1.2"]},{"type":"array","items":{"type":"integer"}}]}
+                """;
+        assertNull(pathValue(definition, ".v1.2", null));
+        assertNull(pathValue(definition, ".1.2", null));
+        assertEquals("ERR11004", pathValue(definition, ".v2.3", null).getCode());
+    }
+
+    @Test
+    void explodedStyledPathCanBeAnArrayOrAnObject() throws Exception {
+        for (boolean matrix : new boolean[]{true, false}) {
+            String definition = """
+                    "style":"%s","explode":true,"schema":{"oneOf":[
+                    {"type":"array","items":{"type":"integer"}},
+                    {"type":"object","required":["n"],"properties":{"n":{"type":"integer"}}}]}
+                    """.formatted(matrix ? "matrix" : "label");
+            assertNull(pathValue(definition, matrix ? ";n=1" : ".n=1", null));
+            assertNull(pathValue(definition, matrix ? ";petId=1;petId=2" : ".1.2", null));
+            assertEquals("ERR11004", pathValue(definition, matrix ? ";n=x" : ".n=x", null).getCode());
+        }
+    }
+
+    @Test
+    void styledScalarAndObjectParametersDecodeTheirOwnPrefixes() throws Exception {
+        for (boolean matrix : new boolean[]{true, false}) {
+            String style = matrix ? "\"style\":\"matrix\"," : "\"style\":\"label\",";
+            String prefix = matrix ? ";petId=" : ".";
+            String scalar = style + "\"schema\":{\"type\":\"integer\"}";
+            assertNull(pathValue(scalar, prefix + "5", null));
+            assertEquals("ERR11004", pathValue(scalar, prefix + "x", null).getCode());
+            String object = style + """
+                    "schema":{"type":"object","required":["n"],"properties":{"n":{"type":"integer"}}}
+                    """;
+            assertNull(pathValue(object, prefix + "n,1", null));
+            if (!matrix) assertNull(pathValue(object, ".n.1", null));
+            assertNull(pathValue("\"explode\":true," + object, matrix ? ";n=1" : ".n=1", null));
+        }
+    }
+
+    @Test
+    void styledBlankArraysHaveZeroItems() throws Exception {
+        for (String blank : new String[]{".", ";petId", ";petId="}) {
+            for (boolean explode : new boolean[]{false, true}) {
+                String definition = """
+                        "style":"%s","explode":%s,"schema":{"type":"array","maxItems":0,"items":{"type":"integer"}}
+                        """.formatted(blank.equals(".") ? "label" : "matrix", explode);
+                assertNull(pathValue(definition, blank, null));
+                assertEquals("ERR11004", pathValue(definition.replace("maxItems\":0", "minItems\":1"), blank, null).getCode());
+            }
+        }
+    }
 }

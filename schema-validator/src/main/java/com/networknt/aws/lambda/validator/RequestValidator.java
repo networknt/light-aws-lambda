@@ -213,6 +213,7 @@ public class RequestValidator {
             boolean encoded = false;
             String value = requestEvent.getPathParameters() != null && StringUtils.isNotBlank(name)
                     ? requestEvent.getPathParameters().get(name) : null;
+            boolean invokerValue = value != null && requestEvent.getRequestContext() == null;
             for (int i = 0; i < template.parts().size() && i < requestPath.parts().size(); i++) {
                 if (!template.isParam(i) || !name.equals(template.paramName(i))) continue;
 
@@ -235,8 +236,8 @@ public class RequestValidator {
                 Status status;
                 if (style == null || "simple".equals(style)) {
                     status = validateSimple(List.of(value), check, shape, encoded);
-                } else if (shape.array && ("label".equals(style) || "matrix".equals(style))) {
-                    status = validateStyledPathArray(value, check, shape, encoded);
+                } else if ("label".equals(style) || "matrix".equals(style)) {
+                    status = validateStyledPath(value, check, shape, encoded, invokerValue);
                 } else {
                     status = check.validate(encoded ? decodePathSegment(value) : value);
                 }
@@ -246,34 +247,93 @@ public class RequestValidator {
         return null;
     }
 
-    private Status validateStyledPathArray(String value, ParameterCheck check, ParameterShape shape, boolean encoded) {
+    private Status validateStyledPath(String value, ParameterCheck check, ParameterShape shape,
+                                      boolean encoded, boolean bareMatrix) {
         Parameter parameter = check.parameter;
         boolean matrix = "matrix".equals(parameter.getStyle());
-        String assignment = parameter.getName() + "=";
-        String prefix = matrix ? ";" + assignment : ".";
-        if (!value.startsWith(prefix)) return invalidSimple(parameter, null);
-        String payload = value.substring(prefix.length());
-        if (!parameter.isExplode()) {
-            if (matrix && payload.contains(";")) return invalidSimple(parameter, null);
-            return validateSimple(List.of(payload), check, shape, encoded);
+        boolean explode = parameter.isExplode();
+        String payload;
+        if (matrix) {
+            String name = ";" + parameter.getName();
+            if (bareMatrix && !value.startsWith(";")) {
+                // Undertow removes the matrix syntax. The invoker exposes only the first named value.
+                payload = value;
+            } else if (value.equals(name)) {
+                payload = "";
+            } else if (value.startsWith(name + "=")) {
+                payload = value.substring(name.length() + 1);
+            } else if (explode && shape.object && value.startsWith(";")) {
+                return validateMatrixObject(value, check, shape, null, encoded);
+            } else {
+                return invalidSimple(parameter, null);
+            }
+            if (!explode && payload.contains(";")) return invalidSimple(parameter, null);
+        } else {
+            if (!value.startsWith(".")) return invalidSimple(parameter, null);
+            payload = value.substring(1);
         }
 
-        // Exploded labels repeat the dot, while matrix arrays repeat the entire named prefix.
-        String[] parts = payload.split(matrix ? ";" : "\\.", -1);
-        if (shape.scalar && parts.length == 1) {
+        // A dot can belong to a scalar such as a version number, even for exploded labels.
+        if ((shape.scalar || (!shape.array && !shape.object)) && (!matrix || !payload.contains(";"))) {
             Status scalar = check.validate(encoded ? decodePathSegment(payload) : payload);
-            if (scalar == null || !SchemaValidator.VALIDATOR_SCHEMA.equals(scalar.getCode())) return scalar;
+            if (scalar == null || (!shape.array && !shape.object)
+                    || !SchemaValidator.VALIDATOR_SCHEMA.equals(scalar.getCode())) return scalar;
         }
-        var array = Config.getInstance().getMapper().createArrayNode();
-        for (int i = 0; i < parts.length; i++) {
-            String item = parts[i];
-            if (matrix && i > 0) {
-                if (!item.startsWith(assignment)) return invalidSimple(parameter, null);
-                item = item.substring(assignment.length());
+
+        if (matrix && explode) {
+            Status error = null;
+            if (shape.array) {
+                List<String> items = new ArrayList<>();
+                if (!payload.isEmpty()) {
+                    String[] parts = payload.split(";", -1);
+                    items.add(parts[0]);
+                    String assignment = parameter.getName() + "=";
+                    for (int i = 1; i < parts.length; i++) {
+                        if (!parts[i].startsWith(assignment)) {
+                            if (shape.object) return validateMatrixObject(value, check, shape, null, encoded);
+                            return invalidSimple(parameter, null);
+                        }
+                        items.add(parts[i].substring(assignment.length()));
+                    }
+                }
+                error = validatePathItems(items, check, encoded);
+                if (error == null || !SchemaValidator.VALIDATOR_SCHEMA.equals(error.getCode())) return error;
             }
-            array.add(encoded ? decodePathSegment(item) : item);
+            return shape.object ? validateMatrixObject(value, check, shape, error, encoded) : error;
         }
+
+        Status status = validateStyledParts(payload, explode ? "\\." : ",", check, shape, encoded);
+        // Older OpenAPI style tables also use dots for compact labels. Prefer the comma
+        // interpretation so a decimal or a string containing dots stays a single item.
+        if (!matrix && !explode && payload.contains(".") && !payload.contains(",")
+                && status != null && SchemaValidator.VALIDATOR_SCHEMA.equals(status.getCode())) {
+            return validateStyledParts(payload, "\\.", check, shape, encoded);
+        }
+        return status;
+    }
+
+    private Status validateStyledParts(String payload, String delimiter, ParameterCheck check,
+                                       ParameterShape shape, boolean encoded) {
+        List<String> parts = payload.isEmpty() ? List.of() : Arrays.asList(payload.split(delimiter, -1));
+        Status error = null;
+        if (shape.array) {
+            error = validatePathItems(parts, check, encoded);
+            if (error == null || !shape.object || !SchemaValidator.VALIDATOR_SCHEMA.equals(error.getCode())) return error;
+        }
+        return validateSimpleObject(parts, check, new QueryField(check, shape), error, encoded);
+    }
+
+    private Status validatePathItems(List<String> parts, ParameterCheck check, boolean encoded) {
+        var array = Config.getInstance().getMapper().createArrayNode();
+        for (String item : parts) array.add(encoded ? decodePathSegment(item) : item);
         return check.validate(array);
+    }
+
+    private Status validateMatrixObject(String value, ParameterCheck check, ParameterShape shape,
+                                        Status error, boolean encoded) {
+        if (!value.startsWith(";")) return invalidSimple(check.parameter, error);
+        return validateSimpleObject(Arrays.asList(value.substring(1).split(";", -1)), check,
+                new QueryField(check, shape), error, encoded);
     }
 
     private static String decodePathSegment(String segment) {

@@ -35,6 +35,7 @@ import software.amazon.awssdk.services.sts.model.AssumeRoleRequest;
 import software.amazon.awssdk.services.sts.model.AssumeRoleWithWebIdentityRequest;
 
 import java.net.URI;
+import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -419,28 +420,60 @@ public class LambdaFunctionHandler implements LightHttpHandler {
         if (uri == null || uri.indexOf(';') < 0) return path;
 
         PathTemplateMatch match = exchange.getAttachment(PathTemplateMatch.ATTACHMENT_KEY);
-        Map<String, StringBuilder> fields = new HashMap<>();
+        Map<String, String> route = match == null ? Map.of() : match.getParameters();
+        String[] template = match == null ? null : match.getMatchedTemplate().split("/", -1);
+        parameters.putAll(route);
         String[] raw = uri.split("/", -1);
         String[] decoded = path.split("/", -1);
+        Map<String, String> matrix = new HashMap<>();
         for (int i = 0; i < raw.length; i++) {
             int start = raw[i].indexOf(';');
             if (start < 0) continue;
-            // Restore a standalone matrix segment for downstream OpenAPI route matching.
-            // Leave decoded route values and rewritten paths intact.
-            if (start == 0 && raw.length == decoded.length && decoded[i].isEmpty()) decoded[i] = raw[i];
-            for (String field : raw[i].substring(start + 1).split(";")) {
-                int equals = field.indexOf('=');
-                String name = equals < 0 ? field : field.substring(0, equals);
-                if (name.isEmpty() || !parameters.containsKey(name)) continue;
-                if (match != null && match.getParameters().containsKey(name)) {
-                    parameters.put(name, match.getParameters().get(name));
-                    continue;
+            // Group repeated assignments only within this segment. A standalone matrix
+            // value takes precedence over fields attached to other path components.
+            Map<String, StringBuilder> fields = matrixFields(raw[i].substring(start + 1));
+            fields.forEach((name, field) -> {
+                if (!parameters.containsKey(name) || route.containsKey(name)) return;
+                if (start == 0) matrix.put(name, field.toString());
+                else matrix.putIfAbsent(name, field.toString());
+            });
+
+            if (start != 0 || raw.length != decoded.length || !decoded[i].isEmpty()) continue;
+            decoded[i] = raw[i];
+            // Handler.start appends a blank match for a standalone matrix slot.
+            // Only that slot can supply the value for this template variable.
+            if (template != null && template.length == raw.length
+                    && template[i].startsWith("{") && template[i].endsWith("}")) {
+                String name = template[i].substring(1, template[i].length() - 1);
+                if ("".equals(route.get(name))) {
+                    StringBuilder field = fields.get(name);
+                    parameters.put(name, field == null ? raw[i] : field.toString());
                 }
-                fields.computeIfAbsent(name, key -> new StringBuilder()).append(';').append(field);
             }
         }
-        fields.forEach((name, value) -> parameters.put(name, value.toString()));
+        parameters.putAll(matrix);
         return String.join("/", decoded);
+    }
+
+    private static Map<String, StringBuilder> matrixFields(String segment) {
+        Map<String, StringBuilder> fields = new HashMap<>();
+        for (String field : segment.split(";")) {
+            int equals = field.indexOf('=');
+            String name = equals < 0 ? field : field.substring(0, equals);
+            if (name.isEmpty()) continue;
+            // Decode the name once for lookup, keeping item delimiters escaped until validation.
+            if (name.indexOf('%') >= 0) {
+                try {
+                    name = URLDecoder.decode(name.replace("+", "%2B"), StandardCharsets.UTF_8);
+                } catch (IllegalArgumentException ignored) {
+                    // Keep malformed escapes literal, as for other path parameters.
+                }
+            }
+            StringBuilder value = fields.computeIfAbsent(name, key -> new StringBuilder());
+            value.append(';').append(name);
+            if (equals >= 0) value.append(field, equals, field.length());
+        }
+        return fields;
     }
 
     private static Map<String, String> convertPathParameters(Map<String, Deque<String>> params) {

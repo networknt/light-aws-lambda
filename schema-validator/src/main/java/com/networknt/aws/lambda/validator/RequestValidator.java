@@ -20,7 +20,6 @@ import com.networknt.openapi.NormalisedPath;
 import com.networknt.openapi.OpenApiOperation;
 import com.networknt.openapi.ValidatorConfig;
 import com.networknt.status.Status;
-import com.networknt.utility.MapUtil;
 import com.networknt.utility.StringUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -199,7 +198,8 @@ public class RequestValidator {
             if (!ParameterType.is(parameter.getIn(), ParameterType.PATH)) continue;
 
             String name = parameter.getName();
-            String value = getDeserializedValue(requestEvent, name, ParameterType.PATH);
+            String value = requestEvent.getPathParameters() != null && StringUtils.isNotBlank(name)
+                    ? requestEvent.getPathParameters().get(name) : null;
             for (int i = 0; i < template.parts().size() && i < requestPath.parts().size(); i++) {
                 if (!template.isParam(i) || !name.equals(template.paramName(i))) continue;
 
@@ -330,8 +330,7 @@ public class RequestValidator {
             return object.isEmpty() ? missingQuery(parameter, operation) : validateParameterValue(object, parameter);
         }
 
-        if (shape.scalar && values.size() > 1) return invalidQuery(parameter);
-        // With no declared type, check every occurrence rather than silently picking one.
+        // Check every scalar occurrence while evaluating presence across the whole list.
         boolean present = false;
         for (String text : values) {
             if (text == null || (text.isEmpty() && !parameter.isAllowEmptyValue())) continue;
@@ -650,46 +649,71 @@ public class RequestValidator {
         return cookies;
     }
 
-    private Status validateHeaderParameters(final APIGatewayProxyRequestEvent requestEvent,
-                                            final OpenApiOperation openApiOperation, final Collection<Parameter> parameters) {
-        ValidationResult result = validateDeserializedValues(requestEvent, parameters, ParameterType.HEADER);
-        if (result.getStatus() != null || result.getSkippedParameters().isEmpty()) {
-            return result.getStatus();
-        }
-
-        return result.getSkippedParameters().stream()
-                .map(p -> validateHeader(requestEvent, openApiOperation, p))
-                .filter(Objects::nonNull)
-                .findFirst()
-                .orElse(null);
-    }
-
-    private Status validateHeader(final APIGatewayProxyRequestEvent requestEvent,
-                                  final OpenApiOperation openApiOperation,
-                                  final Parameter headerParameter) {
-        final Optional<String> headerValue = Optional.ofNullable(requestEvent.getHeaders())
-                .flatMap(headers -> MapUtil.getValueIgnoreCase(headers, headerParameter.getName()));
-        if (headerValue.isPresent()) return validateParameterValue(headerValue.get(), headerParameter);
-        boolean found = false;
-        if (requestEvent.getMultiValueHeaders() != null) {
-            for (var entry : requestEvent.getMultiValueHeaders().entrySet()) {
-                if (!headerParameter.getName().equalsIgnoreCase(entry.getKey()) || entry.getValue() == null) continue;
-                for (String value : entry.getValue()) {
-                    if (value == null) continue;
-                    found = true;
-                    Status status = validateParameterValue(value, headerParameter);
-                    if (status != null) return status;
-                }
-            }
-        }
-        if (!found && headerParameter.isRequired()) {
-            return new Status(VALIDATOR_REQUEST_PARAMETER_HEADER_MISSING, headerParameter.getName(), openApiOperation.getPathString().original());
+    private Status validateHeaderParameters(APIGatewayProxyRequestEvent event, OpenApiOperation operation,
+                                            Collection<Parameter> parameters) {
+        for (Parameter parameter : parameters) {
+            if (!ParameterType.is(parameter.getIn(), ParameterType.HEADER)) continue;
+            Status status = validateHeader(event, operation, parameter);
+            if (status != null) return status;
         }
         return null;
     }
 
+    private Status validateHeader(APIGatewayProxyRequestEvent event, OpenApiOperation operation, Parameter parameter) {
+        String name = parameter.getName();
+        List<String> values = new ArrayList<>();
+        if (event.getMultiValueHeaders() != null) {
+            event.getMultiValueHeaders().forEach((key, headers) -> {
+                if (name.equalsIgnoreCase(key) && headers != null) {
+                    for (String header : headers) {
+                        if (header != null) values.add(header);
+                    }
+                }
+            });
+        }
+        // Gateway mirrors an occurrence in the single-value map. Never count it twice.
+        if (values.isEmpty() && event.getHeaders() != null) {
+            event.getHeaders().forEach((key, value) -> {
+                if (name.equalsIgnoreCase(key) && value != null) values.add(value);
+            });
+        }
+        if (values.isEmpty()) {
+            return parameter.isRequired()
+                    ? new Status(VALIDATOR_REQUEST_PARAMETER_HEADER_MISSING, name, operation.getPathString().original())
+                    : null;
+        }
+        ParameterShape shape = new ParameterShape(parameter.getSchema());
+        if (shape.array && !shape.scalar && !shape.object) {
+            // OpenAPI simple-style arrays span all header lines, including comma-separated items.
+            var array = Config.getInstance().getMapper().createArrayNode();
+            for (String value : values) {
+                for (String item : value.split(",", -1)) array.add(item.trim());
+            }
+            return validateParameterValue(array, parameter);
+        }
+        for (String value : values) {
+            Status status = validateParameterValue(value, parameter);
+            if (status != null) return status;
+        }
+        return null;
+    }
 
-    private Status validateParameterValue(final String value, final Parameter parameter) {
+    /**
+     * Checks one scalar occurrence without modifying the parameter or requiring an event.
+     * Use a validator configured with the same OpenAPI document as the resolved parameter.
+     * Pass decoded query text or a single header value, without JSON quoting or further URL decoding.
+     * Null and disallowed empty query values are absent. Presence and required checks belong to
+     * {@link #validateRequest}, as do collection constraints. Do not call this per array item.
+     *
+     * @param value scalar text supplied by the gateway, or null for an absent value
+     * @param parameter effective, resolved OpenAPI parameter
+     * @return null for absent, valid or unconstrained values (including content-only declarations),
+     *         ERR11004 for a schema mismatch or ERR11003 if the schema cannot be loaded
+     */
+    public Status validateParameterValue(final String value, final Parameter parameter) {
+        requireNonNull(parameter, "A parameter is required");
+        if (value == null || (value.isEmpty() && ParameterType.is(parameter.getIn(), ParameterType.QUERY)
+                && !parameter.isAllowEmptyValue())) return null;
         return validateParameterValue(new TextNode(value), parameter);
     }
 
@@ -705,63 +729,5 @@ public class RequestValidator {
         return ParameterType.is(parameter.getIn(), ParameterType.QUERY)
                 ? schemaValidator.validateQuery(value, schema, parameter.getName())
                 : schemaValidator.validate(value, schema, parameter.getName());
-    }
-
-    private ValidationResult validateDeserializedValues(final APIGatewayProxyRequestEvent requestEvent, final Collection<Parameter> parameters, final ParameterType type) {
-        ValidationResult validationResult = new ValidationResult();
-
-        parameters.stream()
-                .filter(p -> ParameterType.is(p.getIn(), type))
-                .forEach(p->{
-                    String deserializedValue = getDeserializedValue(requestEvent, p.getName(), type);
-                    if (null==deserializedValue) {
-                        validationResult.addSkipped(p);
-                    }else {
-                        Status s = validateParameterValue(deserializedValue, p);
-                        validationResult.addStatus(s);
-                    }
-                });
-
-        return validationResult;
-    }
-
-    private String getDeserializedValue(final APIGatewayProxyRequestEvent requestEvent, final String name, final ParameterType type) {
-        if (null != type && StringUtils.isNotBlank(name)) {
-            switch(type){
-                case PATH:
-                    return requestEvent.getPathParameters() != null ? requestEvent.getPathParameters().get(name) : null;
-                case HEADER:
-                    return requestEvent.getHeaders() != null ? requestEvent.getHeaders().get(name) : null;
-            }
-        }
-        return null;
-    }
-
-
-    static class ValidationResult {
-        private final Set<Parameter> skippedParameters = new HashSet<>();;
-        private final List<Status> statuses = new ArrayList<>();
-
-        public void addSkipped(Parameter p) {
-            skippedParameters.add(p);
-        }
-
-        public void addStatus(Status s) {
-            if (null!=s) {
-                statuses.add(s);
-            }
-        }
-
-        public Set<Parameter> getSkippedParameters(){
-            return Collections.unmodifiableSet(skippedParameters);
-        }
-
-        public Status getStatus() {
-            return statuses.isEmpty()?null:statuses.get(0);
-        }
-
-        public List<Status> getAllStatuses(){
-            return Collections.unmodifiableList(statuses);
-        }
     }
 }

@@ -170,4 +170,32 @@ class ParameterValueTest {
         var broken = fixture("header", "\"schema\":{\"$ref\":\"#/components/schemas/Missing\"}", "");
         error("ERR11003", broken.validator().validateParameterValue("1", broken.parameter()));
     }
+
+    @Test
+    void blankArrayHeaderIsPresentWithZeroItems() throws Exception {
+        var empty = fixture("header", """
+                "schema":{"type":"array","items":{"type":"integer"},"maxItems":0}
+                """, "");
+        var nonempty = fixture("header", """
+                "schema":{"type":"array","items":{"type":"integer"},"minItems":1}
+                """, "");
+        for (String value : List.of("", " \t ", ", ,")) {
+            var request = new APIGatewayProxyRequestEvent().withHeaders(Map.of("Tag", value));
+            assertNull(empty.check(request));
+            error("ERR11004", nonempty.check(request));
+        }
+        error("ERR11017", empty.check(new APIGatewayProxyRequestEvent()));
+    }
+
+    @Test
+    void arrayHeadersIgnoreEmptyElementsAcrossLines() throws Exception {
+        var header = fixture("header", """
+                "schema":{"type":"array","items":{"type":"integer"},"minItems":2,"maxItems":2}
+                """, "");
+        assertNull(header.check(event("header", "1,2,")));
+        assertNull(header.check(event("header", "1,,2")));
+        assertNull(header.check(event("header", ",1, \t", " , 2,")));
+        error("ERR11004", header.check(event("header", ",1,,")));
+        error("ERR11004", header.check(event("header", "1,,bad,")));
+    }
 }

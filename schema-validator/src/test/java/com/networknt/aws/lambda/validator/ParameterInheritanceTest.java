@@ -475,8 +475,8 @@ class ParameterInheritanceTest {
     }
 
     @Test
-    void matrixValuesFromInvokerHaveNoPrefix() throws Exception {
-        // Undertow splits both compact and exploded arrays. The invoker forwards only the first item.
+    void legacyInvokerMatrixValuesHaveNoPrefix() throws Exception {
+        // Undertow splits both compact and exploded arrays. Older invokers forwarded only the first item.
         for (boolean explode : new boolean[]{false, true}) {
             String definition = """
                     "style":"matrix","explode":%s,"schema":{"type":"array","items":{"type":"integer"}}

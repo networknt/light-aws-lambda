@@ -305,4 +305,72 @@ class ParameterInheritanceTest {
         assertEquals(SchemaValidator.VALIDATOR_SCHEMA, queryValue(schema, "4").getCode());
         assertEquals(SchemaValidator.VALIDATOR_SCHEMA, queryValue("{\"enum\":[4],\"const\":5}", "5").getCode());
     }
+
+    private Status pathValue(String definition, String raw, String named) throws Exception {
+        String parameter = """
+                {"in":"path","name":"petId","required":true,%s}
+                """.formatted(definition);
+        return validate(parameter, "", null, named == null ? null : Map.of("petId", named), null,
+                "/stores/main/pets/" + raw);
+    }
+
+    @Test
+    void simplePathArraysCheckEveryItemAndLength() throws Exception {
+        String ids = """
+                "schema":{"type":"array","items":{"type":"integer"}}
+                """;
+        assertEquals("ERR11004", pathValue(ids, "bad", null).getCode());
+        assertEquals("ERR11004", pathValue(ids, "1,bad", "1,bad").getCode());
+        String pair = """
+                "style":"simple","schema":{"type":"array","minItems":2,"items":{"type":"integer"}}
+                """;
+        assertNull(pathValue(pair, "1,2", null));
+        assertNull(pathValue(pair, "1,2", "1,2"));
+        assertEquals("ERR11004", pathValue(pair, "1", null).getCode());
+    }
+
+    @Test
+    void simplePathObjectsCheckBothSerializations() throws Exception {
+        for (boolean explode : new boolean[]{false, true}) {
+            String object = """
+                    "explode":%s,"schema":{"type":"object","required":["n"],
+                     "properties":{"n":{"type":"integer"}}}
+                    """.formatted(explode);
+            String key = explode ? "n=" : "n,";
+            assertNull(pathValue(object, key + "1", null));
+            assertEquals("ERR11004", pathValue(object, key + "bad", null).getCode());
+            assertEquals("ERR11004", pathValue(object, "n", null).getCode());
+        }
+    }
+
+    @Test
+    void simplePathsValidateKeywordOrArray() throws Exception {
+        String choice = """
+                "schema":{"oneOf":[{"type":"string","enum":["all"]},
+                 {"type":"array","items":{"type":"integer"}}]}
+                """;
+        assertNull(pathValue(choice, "all", null));
+        assertNull(pathValue(choice, "1,2", null));
+        assertEquals("ERR11004", pathValue(choice, "bad", null).getCode());
+        assertEquals("ERR11004", pathValue(choice, "1,bad", null).getCode());
+    }
+
+    @Test
+    void escapedPathSeparatorsAreDataAndDecodeOnlyOnce() throws Exception {
+        String array = """
+                "schema":{"type":"array","minItems":2,"maxItems":2,
+                 "items":{"type":"string","enum":["a,b","%2C+"]}}
+                """;
+        String raw = "a%2Cb,%252C+";
+        assertNull(pathValue(array, raw, null));
+        assertNull(pathValue(array, raw, raw));
+        assertNull(pathValue(array, raw, "a,b,%2C+"));
+        assertEquals("ERR11004", pathValue(array, "a,b,%252C+", null).getCode());
+        String object = """
+                "explode":true,"schema":{"type":"object","required":["a=b"],
+                 "properties":{"a=b":{"type":"string","enum":["x,y"]}}}
+                """;
+        assertNull(pathValue(object, "a%3Db=x%2Cy", null));
+        assertEquals("ERR11004", pathValue(object, "a%3Db=x%2Cz", null).getCode());
+    }
 }

@@ -45,6 +45,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Function;
 import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
 
@@ -204,11 +205,15 @@ public class SchemaValidator {
     }
 
     private Status validateParameter(JsonNode value, JsonNode schema, String at, Input input) {
-        NodePath instanceLocation = new NodePath(pathType);
-        if (at != null) {
-            instanceLocation = instanceLocation.append(at);
-        }
-        return doValidate(value, schema, input, false, pathType, instanceLocation);
+        return prepareParameter(schema, at, input == Input.QUERY).apply(value);
+    }
+
+    // The caller owns this check for one parameter in one request. Keep the
+    // compiled schema and error location together, never the submitted values.
+    Function<JsonNode, Status> prepareParameter(JsonNode schema, String at, boolean serializedCollections) {
+        NodePath location = new NodePath(pathType);
+        if (at != null) location = location.append(at);
+        return prepare(schema, serializedCollections ? Input.QUERY : Input.PARAMETER, false, pathType, location);
     }
 
     public Status validate(final JsonNode value, final JsonNode schema, NodePath instanceLocation) {
@@ -482,9 +487,12 @@ public class SchemaValidator {
     private Status doValidate(final JsonNode value, final JsonNode schema, Input input,
                               boolean nullableKeywordEnabled, PathType validationPathType,
                               NodePath instanceLocation) {
-        requireNonNull(schema, "A schema is required");
+        return prepare(schema, input, nullableKeywordEnabled, validationPathType, instanceLocation).apply(value);
+    }
 
-        List<Error> processingReport = null;
+    private Function<JsonNode, Status> prepare(JsonNode schema, Input input, boolean nullableKeywordEnabled,
+                                               PathType validationPathType, NodePath instanceLocation) {
+        requireNonNull(schema, "A schema is required");
         try {
             JsonNode validationSchema = schema.deepCopy();
             // Request parameters opt into loose types. JSON bodies use strict types.
@@ -499,18 +507,24 @@ public class SchemaValidator {
             }
             Schema jsonSchema = getRegistry(input != Input.BODY, nullableKeywordEnabled, validationPathType)
                     .getSchema(validationSchema);
-            processingReport = jsonSchema.validate(value);
+            return value -> {
+                try {
+                    List<Error> errors = jsonSchema.validate(value);
+                    return errors == null || errors.isEmpty() ? null
+                            : new Status(VALIDATOR_SCHEMA, formatError(errors.get(0), instanceLocation));
+                } catch (Exception e) {
+                    return validationFailure(e);
+                }
+            };
         } catch (Exception e) {
-            LOG.error("Unable to validate the value against the OpenAPI schema", e);
-            return new Status(VALIDATOR_SCHEMA_INVALID_JSON, e.getMessage());
+            Status failure = validationFailure(e);
+            return value -> failure;
         }
+    }
 
-        if(processingReport != null && !processingReport.isEmpty()) {
-            Error error = processingReport.get(0);
-            return new Status(VALIDATOR_SCHEMA, formatError(error, instanceLocation));
-        }
-
-        return null;
+    private static Status validationFailure(Exception e) {
+        LOG.error("Unable to validate the value against the OpenAPI schema", e);
+        return new Status(VALIDATOR_SCHEMA_INVALID_JSON, e.getMessage());
     }
 
     private SchemaRegistry getRegistry(boolean typeLoose, boolean nullableKeywordEnabled,

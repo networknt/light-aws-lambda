@@ -9,11 +9,13 @@ import com.networknt.openapi.OpenApiOperation;
 import com.networknt.openapi.ValidatorConfig;
 import com.networknt.status.Status;
 import org.junit.jupiter.api.Test;
+import tools.jackson.databind.JsonNode;
 
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Function;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -363,5 +365,74 @@ class ParameterValueTest {
         var status = f.check(singleHeader("bad"));
         error("ERR11004", status);
         assertFalse(status.getDescription().contains("Invalid header serialization"));
+    }
+
+    @Test
+    void disagreeingHeaderMapsCheckBothRepresentations() throws Exception {
+        var f = fixture("header", "\"schema\":" + NUMBER, "");
+        var request = event("header", "1", "2");
+        error("ERR11004", f.check(request.withHeaders(Map.of("TAG", "bad"))));
+        assertNull(f.check(request.withHeaders(Map.of("tag", "4"))));
+        error("ERR11004", f.check(event("header", "bad", "1").withHeaders(Map.of("TAG", "2"))));
+    }
+
+    @Test
+    void distinctHeaderViewsAreCheckedAsSeparateCollections() throws Exception {
+        var f = fixture("header", """
+                "schema":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"integer"}}
+                """, "");
+        var request = event("header", "1", "2");
+        assertNull(f.check(request));
+        assertNull(f.check(request.withHeaders(Map.of("TAG", "1,2"))));
+        error("ERR11004", f.check(request.withHeaders(Map.of("tag", "1,bad"))));
+    }
+
+    @Test
+    void blankHeaderArrayPropertyIsPresentWithNoItems() throws Exception {
+        for (boolean explode : List.of(false, true)) {
+            String definition = """
+                    "explode":%s,"schema":{"type":"object","required":["ids"],
+                     "properties":{"ids":{"type":"array","maxItems":0,"items":{"type":"integer"}}}}
+                    """.formatted(explode);
+            String value = explode ? "ids=" : "ids,";
+            assertNull(fixture("header", definition, "").check(singleHeader(value)));
+            var nonempty = fixture("header", definition.replace("maxItems\":0", "minItems\":1"), "");
+            error("ERR11004", nonempty.check(singleHeader(value)));
+            assertNull(nonempty.check(singleHeader(value + "1")));
+        }
+    }
+
+    @Test
+    void repeatedValuesPrepareOncePerParameterAndRequest() throws Exception {
+        class CountingValidator extends SchemaValidator {
+            int preparations;
+
+            @Override
+            Function<JsonNode, Status> prepareParameter(JsonNode schema, String name, boolean collections) {
+                preparations++;
+                return super.prepareParameter(schema, name, collections);
+            }
+        }
+        var schema = new CountingValidator();
+        var validator = new RequestValidator(schema, ValidatorConfig.load());
+        var f = fixture("query", "\"schema\":" + NUMBER, """
+                {"in":"header","name":"Tag","schema":{"type":"integer","not":{"const":3}}}
+                """);
+        var values = new String[2500];
+        Arrays.fill(values, "1");
+        var request = event("query", values)
+                .withMultiValueHeaders(Map.of("TAG", List.copyOf(Arrays.asList(values))))
+                .withHeaders(Map.of("tag", "2"));
+        assertNull(validator.validateRequest(f.route(), request, f.operation()));
+        assertEquals(2, schema.preparations);
+
+        values[values.length - 1] = "3";
+        request.setMultiValueQueryStringParameters(Map.of("Tag", Arrays.asList(values)));
+        error("ERR11004", validator.validateRequest(f.route(), request, f.operation()));
+        assertEquals(3, schema.preparations);
+        request.setMultiValueQueryStringParameters(Map.of("Tag", List.of("1")));
+        request.setMultiValueHeaders(Map.of("TAG", Arrays.asList(values)));
+        error("ERR11004", validator.validateRequest(f.route(), request, f.operation()));
+        assertEquals(5, schema.preparations);
     }
 }

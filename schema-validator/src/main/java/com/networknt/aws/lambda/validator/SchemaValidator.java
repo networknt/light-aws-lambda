@@ -39,6 +39,7 @@ import org.slf4j.LoggerFactory;
 import java.util.ArrayList;
 import java.util.EnumSet;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -353,16 +354,62 @@ public class SchemaValidator {
 
     private static JsonNode combine(ObjectNode parent, String keyword, List<JsonNode> schemas) {
         if (schemas.isEmpty()) return null;
-        if (schemas.size() == 1) return schemas.get(0);
+        Set<JsonNode> unique = new LinkedHashSet<>();
+        for (JsonNode schema : schemas) {
+            if (schema.size() == 1 && schema.path(keyword).isArray()) {
+                schema.get(keyword).forEach(unique::add);
+            } else {
+                unique.add(schema);
+            }
+        }
+        if (unique.size() == 1) return unique.iterator().next();
         ObjectNode result = parent.objectNode();
-        result.putArray(keyword).addAll(schemas);
+        result.putArray(keyword).addAll(unique);
         return result;
+    }
+
+    // An open alternative permits text but does not identify it as the
+    // intended representation. Require a matching scalar choice first.
+    boolean matchesScalarChoice(JsonNode schema, JsonNode value, String name) {
+        for (String keyword : List.of("anyOf", "oneOf")) {
+            if (!schema.has(keyword)) continue;
+            boolean scalar = false;
+            boolean matched = false;
+            for (JsonNode child : schema.path(keyword)) {
+                if (!queryShapes(child).contains(Shape.SCALAR)) continue;
+                scalar = true;
+                if (matchesScalarChoice(child, value, name) && validateQuery(value, child, name) == null) {
+                    matched = true;
+                    break;
+                }
+            }
+            if (scalar && !matched) return false;
+        }
+        for (JsonNode child : schema.path("allOf")) {
+            if (!matchesScalarChoice(child, value, name)) return false;
+        }
+        return true;
     }
 
     Set<Shape> queryShapes(JsonNode schema) {
         Set<Shape> shapes = EnumSet.noneOf(Shape.class);
         collectShapes(schema, shapes, new HashSet<>());
+        if (shapes.contains(Shape.ARRAY) && shapes.contains(Shape.OBJECT)
+                && requiresArray(schema, new HashSet<>())) return EnumSet.of(Shape.ARRAY);
         return shapes;
+    }
+
+    // An allOf constraint still requires an array when sibling schemas
+    // are open or supply unrelated object keywords.
+    private boolean requiresArray(JsonNode schema, Set<String> visited) {
+        if (hasType(schema, "array") && !hasType(schema, "object")) return true;
+        String ref = schema.path("$ref").asText("");
+        if (jsonNode != null && ref.startsWith("#/components/schemas/") && visited.add(ref)
+                && requiresArray(jsonNode.at(ref.substring("#/components".length())), visited)) return true;
+        for (JsonNode child : schema.path("allOf")) {
+            if (requiresArray(child, visited)) return true;
+        }
+        return false;
     }
 
     private void collectShapes(JsonNode schema, Set<Shape> shapes, Set<String> visited) {

@@ -46,6 +46,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Function;
+import java.util.function.Predicate;
 import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
 
@@ -379,7 +380,7 @@ public class SchemaValidator {
 
     // An open alternative permits text but does not identify it as the
     // intended representation. Require a matching scalar choice first.
-    boolean matchesScalarChoice(JsonNode schema, JsonNode value, String name) {
+    boolean matchesScalarChoice(JsonNode schema, Predicate<JsonNode> matches) {
         for (String keyword : List.of("anyOf", "oneOf")) {
             if (!schema.has(keyword)) continue;
             boolean scalar = false;
@@ -387,7 +388,7 @@ public class SchemaValidator {
             for (JsonNode child : schema.path(keyword)) {
                 if (!queryShapes(child).contains(Shape.SCALAR)) continue;
                 scalar = true;
-                if (matchesScalarChoice(child, value, name) && validateQuery(value, child, name) == null) {
+                if (matchesScalarChoice(child, matches) && matches.test(child)) {
                     matched = true;
                     break;
                 }
@@ -395,7 +396,7 @@ public class SchemaValidator {
             if (scalar && !matched) return false;
         }
         for (JsonNode child : schema.path("allOf")) {
-            if (!matchesScalarChoice(child, value, name)) return false;
+            if (!matchesScalarChoice(child, matches)) return false;
         }
         return true;
     }

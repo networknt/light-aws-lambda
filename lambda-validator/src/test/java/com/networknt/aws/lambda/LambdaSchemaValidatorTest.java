@@ -3,6 +3,10 @@ package com.networknt.aws.lambda;
 import com.amazonaws.services.lambda.runtime.events.APIGatewayProxyRequestEvent;
 import com.amazonaws.services.lambda.runtime.events.APIGatewayProxyResponseEvent;
 import com.fasterxml.jackson.annotation.JsonIgnore;
+import com.networknt.aws.lambda.validator.RequestValidator;
+import com.networknt.aws.lambda.validator.SchemaValidator;
+import com.networknt.status.Status;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
@@ -118,5 +122,24 @@ public class LambdaSchemaValidatorTest {
         APIGatewayProxyResponseEvent response = validator.validateRequest(requestEvent);
         Assertions.assertNotNull(response);
         Assertions.assertEquals(response.getStatusCode(), 400);
+    }
+
+    @Test
+    void schemaFailureReturnsOnlyTheGenericDescription() throws Exception {
+        // Force a schema compilation failure while exercising the production error response.
+        var invalid = objectMapper.createArrayNode();
+        var schemas = new SchemaValidator(LambdaSchemaValidator.helper.openApi3) {
+            @Override
+            public Status validate(JsonNode value, JsonNode schema, boolean loose, boolean nullable) {
+                return super.validate(value, invalid, loose, nullable);
+            }
+        };
+        validator.requestValidator = new RequestValidator(schemas, LambdaSchemaValidator.config);
+        var response = validator.validateRequest(requestEvent.withPath("/pets").withHttpMethod("POST").withBody("{}"));
+        Assertions.assertEquals(400, response.getStatusCode());
+        var body = objectMapper.readTree(response.getBody());
+        Assertions.assertEquals("ERR11003", body.get("code").asText());
+        Assertions.assertEquals(new Status("ERR11003", "Schema validation failed").getDescription(),
+                body.get("description").asText());
     }
 }

@@ -89,13 +89,13 @@ public class RequestValidator {
             return new Status(VALIDATOR_REQUEST_BODY_UNEXPECTED, operation.getMethod(), operation.getPathString().original());
         }
 
-        String type = requestMediaType(event);
+        ContentType type = requestMediaType(event);
         MediaType media = findMediaType(specBody, type);
         if (media == null) {
             return new Status(415, "ERR11108", "CONTENT_TYPE_NOT_SUPPORTED",
                     "The request media type is not supported for this operation.");
         }
-        if (!JSON_MEDIA_TYPE.equals(type)) return null;
+        if (!JSON_MEDIA_TYPE.equals(type.name)) return null;
 
         JsonNode value;
         try {
@@ -121,23 +121,33 @@ public class RequestValidator {
         return schemaValidator.validate(value, schema, false, validatorConfig.isHandleNullableField());
     }
 
-    private static String requestMediaType(APIGatewayProxyRequestEvent event) {
+    private static ContentType requestMediaType(APIGatewayProxyRequestEvent event) {
         // API Gateway can supply either map or both. Reject ambiguous types across the two maps.
-        Set<String> types = new HashSet<>();
+        Set<ContentType> types = new HashSet<>();
         if (event.getHeaders() != null) {
             event.getHeaders().forEach((name, value) -> {
-                if (CONTENT_TYPE.equalsIgnoreCase(name)) types.add(mediaTypeName(value));
+                if (CONTENT_TYPE.equalsIgnoreCase(name)) types.add(ContentType.parse(value));
             });
         }
         if (event.getMultiValueHeaders() != null) {
             event.getMultiValueHeaders().forEach((name, values) -> {
                 if (!CONTENT_TYPE.equalsIgnoreCase(name)) return;
-                if (values == null || values.isEmpty()) types.add("");
-                else values.forEach(value -> types.add(mediaTypeName(value)));
+                if (values == null || values.isEmpty()) types.add(null);
+                else values.forEach(value -> types.add(ContentType.parse(value)));
             });
         }
-        if (types.isEmpty()) return JSON_MEDIA_TYPE;
-        return types.size() == 1 ? types.iterator().next() : "";
+        if (types.isEmpty()) return new ContentType(JSON_MEDIA_TYPE, Map.of(), null, Set.of());
+        if (types.contains(null)) return null;
+        ContentType first = types.iterator().next();
+        if (types.size() == 1) return first;
+
+        // Header copies can disagree on charset. In that case neither charset gets preference.
+        Set<String> invalid = new HashSet<>();
+        for (ContentType type : types) {
+            if (!first.name.equals(type.name) || !first.parameters.equals(type.parameters)) return null;
+            invalid.addAll(type.invalid);
+        }
+        return new ContentType(first.name, first.parameters, null, invalid);
     }
 
     private static String mediaTypeName(String value) {
@@ -146,16 +156,114 @@ public class RequestValidator {
         return (end < 0 ? value : value.substring(0, end)).trim().toLowerCase(Locale.ROOT);
     }
 
-    private static MediaType findMediaType(RequestBody specBody, String type) {
-        // Wildcards are allowed in the spec, never in the request Content-Type.
-        if (!MEDIA_TYPE.matcher(type).matches()) return null;
-        String range = type.substring(0, type.indexOf('/')) + "/*";
-        for (String candidate : List.of(type, range, "*/*")) {
-            MediaType exact = specBody.getContentMediaType(candidate);
-            if (exact != null) return exact;
-            for (String key : specBody.getContentMediaTypes().keySet()) {
-                if (candidate.equals(mediaTypeName(key))) return specBody.getContentMediaType(key);
+    private record ContentType(String name, Map<String, String> parameters, String charset, Set<String> invalid) {
+        private static final String TOKEN = "[a-zA-Z0-9!#$%&'*+.^_`|~-]++";
+        // A quoted parameter can contain semicolons and escaped quotes.
+        private static final Pattern PARAMETER = Pattern.compile(
+                ";[ \\t]*+(" + TOKEN + ")[ \\t]*+=[ \\t]*+(?:(" + TOKEN
+                        + ")|\"((?:[^\"\\\\\\r\\n]++|\\\\[^\\r\\n])*+)\")[ \\t]*+");
+
+        static ContentType parse(String value) {
+            String name = mediaTypeName(value);
+            if (name.isEmpty()) return null;
+            int offset = value.indexOf(';');
+            if (offset < 0 || (!JSON_MEDIA_TYPE.equals(name) && !name.endsWith("/*"))) {
+                return new ContentType(name, Map.of(), null, Set.of());
             }
+            var matcher = PARAMETER.matcher(value);
+            Map<String, String> parameters = new HashMap<>();
+            Set<String> invalid = new HashSet<>();
+            while (offset < value.length()) {
+                if (!matcher.region(offset, value.length()).lookingAt()
+                        || (matcher.end() < value.length() && value.charAt(matcher.end()) != ';')) {
+                    // Empty parameters are legal. Keep track of malformed names so that
+                    // unrelated syntax cannot prevent validation against a known schema.
+                    int next = value.indexOf(';', offset + 1);
+                    if (next < 0) next = value.length();
+                    String part = value.substring(offset + 1, next);
+                    int equals = part.indexOf('=');
+                    String key = (equals < 0 ? part : part.substring(0, equals)).trim();
+                    if (!key.isEmpty()) invalid.add(key.toLowerCase(Locale.ROOT));
+                    offset = next;
+                    continue;
+                }
+                String key = matcher.group(1).toLowerCase(Locale.ROOT);
+                String parameter = matcher.group(2);
+                if (parameter == null) parameter = matcher.group(3).replaceAll("\\\\(.)", "$1");
+                if (parameters.putIfAbsent(key, parameter) != null) invalid.add(key);
+                offset = matcher.end();
+            }
+            invalid.forEach(parameters::remove);
+            String charset = parameters.remove("charset");
+            if (charset != null) charset = charset.toLowerCase(Locale.ROOT);
+            invalid.remove("charset");
+            return new ContentType(name, parameters, charset, invalid);
+        }
+
+        // Prefer complete matches, then rank partial matches by supplied parameters.
+        int specificityFor(ContentType request) {
+            int matched = 0;
+            for (var entry : parameters.entrySet()) {
+                String supplied = request.parameters.get(entry.getKey());
+                if (supplied == null) continue;
+                if (!supplied.equals(entry.getValue())) return -1;
+                matched++;
+            }
+            return matched == parameters.size() ? request.parameters.size() + 1 + matched : matched;
+        }
+
+        int charsetPreference(String requested) {
+            if (charset == null) return 1;
+            return charset.equals(requested) ? 2 : 0;
+        }
+
+        int spellingPreference(String key) {
+            if (key.equals(name)) return 2;
+            return key.startsWith(name) ? 1 : 0;
+        }
+    }
+
+    private static MediaType findMediaType(RequestBody specBody, ContentType type) {
+        // Wildcards are allowed in the spec, never in the request Content-Type.
+        if (type == null || !MEDIA_TYPE.matcher(type.name).matches()) return null;
+        String range = type.name.substring(0, type.name.indexOf('/')) + "/*";
+        for (String candidate : List.of(type.name, range, "*/*")) {
+            String best = null;
+            ContentType bestType = null;
+            int specificity = -1;
+            boolean ambiguous = false;
+            for (String key : specBody.getContentMediaTypes().keySet()) {
+                if (!candidate.equals(mediaTypeName(key))) continue;
+                // Non-JSON requests only check whether the media type is declared.
+                if (!JSON_MEDIA_TYPE.equals(type.name)) return specBody.getContentMediaType(key);
+                ContentType declared = ContentType.parse(key);
+                if (declared == null) continue;
+                int score = declared.specificityFor(type);
+                if (score < 0) continue;
+                // A duplicate or malformed version cannot silently fall back to plain JSON.
+                if (!Collections.disjoint(type.invalid, declared.parameters.keySet())) return null;
+                if (score < specificity) continue;
+                if (score == specificity) {
+                    if (!declared.parameters.equals(bestType.parameters)) {
+                        ambiguous = true;
+                        continue;
+                    }
+                    // Only equivalent variants use charset, then the exact media key,
+                    // then declaration order. Neither can resolve a version conflict.
+                    int preference = declared.charsetPreference(type.charset);
+                    int previous = bestType.charsetPreference(type.charset);
+                    if (preference < previous) continue;
+                    if (preference == previous
+                            && declared.spellingPreference(key) <= bestType.spellingPreference(best)) continue;
+                } else {
+                    ambiguous = false;
+                }
+                best = key;
+                bestType = declared;
+                specificity = score;
+            }
+            if (ambiguous) return null;
+            if (best != null) return specBody.getContentMediaType(best);
         }
         return null;
     }

@@ -316,8 +316,9 @@ public class RequestValidator {
                 String[] parts = splitQueryValue(text, style);
                 if (parts.length % 2 != 0) return invalidQuery(parameter);
                 for (int i = 0; i < parts.length; i += 2) {
-                    if (object.has(parts[i])) return invalidQuery(parameter);
                     QueryField property = root.property(parts[i], true);
+                    if (property.array && parts[i + 1].isEmpty() && !parameter.isAllowEmptyValue()) continue;
+                    if (object.has(parts[i])) return invalidQuery(parameter);
                     JsonNode field = new StringNode(parts[i + 1]);
                     if (property.array && (!property.scalar || !property.accepts(field, parameter))) {
                         object.putArray(parts[i]).add(field);
@@ -484,13 +485,16 @@ public class RequestValidator {
             boolean zip = input.anonymous() >= 0 && (!input.list() || rowCounts.getOrDefault(input.group(), 1) == values.size());
             for (int row = 0; row < (zip ? values.size() : 1); row++) {
                 if (input.anonymous() >= 0) input.path()[input.anonymous()] = Integer.toString(row);
+                List<String> items = zip ? values.subList(row, row + 1) : values;
+                // Keep anonymous row positions, but never reserve a path for an absent leaf.
+                if (!parameter.isAllowEmptyValue() && items.stream().allMatch(v -> v == null || v.isEmpty())) continue;
                 QueryNode node = root;
                 for (String name : input.path()) {
                     if (node.values != null) return invalidQuery(parameter);
                     node = node.children.computeIfAbsent(name, ignored -> new QueryNode());
                 }
                 if (node.values != null || !node.children.isEmpty()) return invalidQuery(parameter);
-                node.values = zip ? values.subList(row, row + 1) : values;
+                node.values = items;
                 node.brackets = input.brackets();
             }
         }

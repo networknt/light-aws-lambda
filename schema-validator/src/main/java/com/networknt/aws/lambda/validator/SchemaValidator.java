@@ -356,12 +356,16 @@ public class SchemaValidator {
         if (schemas.isEmpty()) return null;
         Set<JsonNode> unique = new LinkedHashSet<>();
         for (JsonNode schema : schemas) {
+            // An open field projected from another parent supplies no decoding hint.
+            // Keep open choices inside a field's own anyOf or oneOf intact.
+            if ((schema.isBoolean() && schema.asBoolean()) || (schema.isObject() && schema.isEmpty())) continue;
             if (schema.size() == 1 && schema.path(keyword).isArray()) {
                 schema.get(keyword).forEach(unique::add);
             } else {
                 unique.add(schema);
             }
         }
+        if (unique.isEmpty()) return schemas.get(0);
         if (unique.size() == 1) return unique.iterator().next();
         ObjectNode result = parent.objectNode();
         result.putArray(keyword).addAll(unique);

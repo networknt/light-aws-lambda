@@ -1092,4 +1092,72 @@ class RequestParameterTest {
         assertEquals("#/components/schemas/Ids", field.at("/anyOf/0/$ref").asText());
         assertEquals("integer", field.at("/anyOf/1/type").asText());
     }
+
+    @Test
+    void absentLeavesDoNotConflictWithNestedValues() throws Exception {
+        String parameter = """
+                {"in":"query","name":"f","style":"deepObject","allowEmptyValue":false,
+                 "schema":{"type":"object","required":["a"],"properties":{"a":{"anyOf":[
+                  {"type":"array","items":{"type":"integer"}},{"type":"object","required":["k"]}]}}}}
+                """;
+        for (String key : List.of("f[a][0]", "f[a][]", "f[a][k]")) {
+            for (boolean first : List.of(true, false)) {
+                var fields = new java.util.LinkedHashMap<String, String>();
+                if (first) fields.put("f[a]", "");
+                fields.put(key, "1");
+                if (!first) fields.put("f[a]", "");
+                var event = new APIGatewayProxyRequestEvent().withQueryStringParameters(fields);
+                assertNull(validate(parameter, "", event));
+                error("ERR11004", validate(parameter.replace("false", "true"), "", event));
+            }
+        }
+    }
+
+    @Test
+    void compactBlankArrayFieldIsAbsent() throws Exception {
+        String parameter = """
+                {"in":"query","name":"f","explode":false,"schema":{"type":"object","required":["b"],
+                 "properties":{"a":{"$ref":"#/components/schemas/Ids"},"b":{"type":"string"}}}}
+                """;
+        assertNull(validate(parameter, "", query("f", "a,,b,x")));
+        error("ERR11004", validate(parameter, "", query("f", "a,bad,b,x")));
+    }
+
+    @Test
+    void openSiblingDoesNotTurnIndexedValuesIntoMaps() throws Exception {
+        for (String open : List.of("true", "{}")) {
+            for (String ids : List.of(
+                    "{\"anyOf\":[{\"type\":\"integer\"},{\"type\":\"array\",\"items\":{\"enum\":[\"all\"]}}]}",
+                    "{\"anyOf\":[{\"$ref\":\"#/components/schemas/Ids\"},{\"type\":\"array\",\"items\":{\"enum\":[\"all\"]}}]}",
+                    "{\"items\":{\"type\":\"integer\"}}")) {
+                String parameter = """
+                        {"in":"query","name":"f","style":"deepObject","schema":{"type":"object","allOf":[
+                         {"additionalProperties":%s},{"properties":{"ids":%s}}]}}
+                        """.formatted(open, ids);
+                assertNull(validate("3.1.0", parameter, "", query("f[ids][0]", ids.contains("enum") ? "all" : "1")));
+                error("ERR11004", validate("3.1.0", parameter, "", query("f[ids][0]", "bad")));
+            }
+        }
+    }
+
+    @Test
+    void openVariantDoesNotSelectTheContainerForTypedFields() throws Exception {
+        String template = """
+                {"in":"query","name":"f","style":"deepObject","schema":{"type":"object","oneOf":[
+                 {"properties":{"t":{"enum":["x"]}},"additionalProperties":%s},
+                 {"properties":{"t":{"enum":["y"]},"a":%s}}]}}
+                """;
+        String array = "{\"$ref\":\"#/components/schemas/Ids\"}";
+        String either = """
+                {"anyOf":[{"$ref":"#/components/schemas/Ids"},
+                 {"type":"object","additionalProperties":{"type":"array","items":{"enum":["x"]}}}]}
+                """;
+        var event = new APIGatewayProxyRequestEvent();
+        for (String open : List.of("true", "{}")) {
+            error("ERR11004", validate("3.1.0", template.formatted(open, array), "",
+                    event.withQueryStringParameters(Map.of("f[t]", "y", "f[a][k]", "1"))));
+            assertNull(validate("3.1.0", template.formatted(open, either), "",
+                    event.withQueryStringParameters(Map.of("f[t]", "y", "f[a][5]", "x"))));
+        }
+    }
 }

@@ -35,6 +35,8 @@ class MatrixPathEventTest {
     static void start() {
         var routes = new PathTemplateMatcher<String>();
         routes.add("/pets/{petId}", "pets");
+        routes.add("/wild/{petId}/*", "wild");
+        routes.add("/slash/{petId}/", "slash");
         routes.add("/stores/{store}/pets/{petId}", "storePets");
         server = Undertow.builder().addHttpListener(0, "127.0.0.1").setIoThreads(1)
                 .setHandler(exchange -> {
@@ -193,5 +195,39 @@ class MatrixPathEventTest {
             assertNull(validateSchema(request(prefix + ";n=a%3Bb%2520"), true, object));
             assertNotNull(validateSchema(request(prefix + ";n=bad"), true, object));
         }
+    }
+
+    @Test
+    void trailingSlashPreservesMatrixScalarsAndArrays() throws Exception {
+        String integer = "{\"type\":\"integer\"}";
+        var scalar = request("/pets/;petId=5/");
+        assertEquals("", scalar.getQueryStringParameters().get("petId"));
+        assertEquals(";petId=5", scalar.getPathParameters().get("petId"));
+        assertNull(validateSchema(scalar, false, integer));
+        for (boolean explode : new boolean[]{false, true}) {
+            String first = ";petId=1" + (explode ? ";petId=" : ",");
+            var pair = request("/pets/" + first + "2/");
+            assertEquals(first + "2", pair.getPathParameters().get("petId"));
+            assertNull(validate(pair, explode, integer));
+            var error = validateSchema(request("/pets/" + first + "bad/"), explode, """
+                    {"type":"array","items":{"type":"integer"}}
+                    """);
+            assertNotNull(error);
+            assertEquals("ERR11004", error.getCode());
+        }
+    }
+
+    @Test
+    void wildcardTailDoesNotChangeTheMatchedMatrixSlot() throws Exception {
+        var event = request("/wild/;petId=1,2/images/full;petId=9");
+        assertEquals("", event.getQueryStringParameters().get("petId"));
+        assertEquals(";petId=1,2", event.getPathParameters().get("petId"));
+    }
+
+    @Test
+    void templateWithTrailingSlashRestoresMatrixSlot() throws Exception {
+        var event = request("/slash/;petId=5");
+        assertEquals("", event.getQueryStringParameters().get("petId"));
+        assertEquals(";petId=5", event.getPathParameters().get("petId"));
     }
 }

@@ -442,7 +442,7 @@ public class LambdaFunctionHandler implements LightHttpHandler {
             decoded[i] = raw[i];
             // Handler.start appends a blank match for a standalone matrix slot.
             // Only that slot can supply the value for this template variable.
-            if (template != null && template.length == raw.length
+            if (template != null && i < template.length
                     && template[i].startsWith("{") && template[i].endsWith("}")) {
                 String name = template[i].substring(1, template[i].length() - 1);
                 if ("".equals(route.get(name))) {

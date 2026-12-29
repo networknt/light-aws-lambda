@@ -39,11 +39,14 @@ import org.slf4j.LoggerFactory;
 import java.util.ArrayList;
 import java.util.EnumSet;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.regex.Pattern;
+import java.util.regex.PatternSyntaxException;
 
 import static java.util.Objects.requireNonNull;
 
@@ -292,20 +295,137 @@ public class SchemaValidator {
 
     enum Shape { SCALAR, ARRAY, OBJECT }
 
-    boolean acceptsQueryArray(JsonNode schema, JsonNode value, String name) {
-        return queryShapes(schema).contains(Shape.ARRAY) && validateQuery(value, schema, name) == null;
+    enum QueryKey { ITEM, PROPERTY, DECLARED_ONLY }
+
+    // Project one path segment for deserialization. Conditions on a declared
+    // property and its patterns apply together. Parent variants are alternatives:
+    // oneOf exclusivity can only be decided on the complete object.
+    JsonNode queryChild(JsonNode schema, String name, QueryKey key) {
+        return queryChild(schema, name, key, new HashSet<>());
+    }
+
+    private JsonNode queryChild(JsonNode schema, String name, QueryKey key,
+                                Set<String> visiting) {
+        if (!(schema instanceof ObjectNode object)) return null;
+        List<JsonNode> constraints = new ArrayList<>();
+        String ref = schema.path("$ref").asText("");
+        if (jsonNode != null && ref.startsWith("#/components/schemas/") && visiting.add(ref)) {
+            JsonNode target = jsonNode.at(ref.substring("#/components".length()));
+            JsonNode child = queryChild(target, name, key, visiting);
+            visiting.remove(ref);
+            if (openApi30) return child;
+            if (child != null) constraints.add(child);
+        }
+        if (key == QueryKey.ITEM) {
+            if (schema.has("items")) constraints.add(schema.get("items"));
+        } else {
+            JsonNode declared = schema.path("properties").get(name);
+            if (declared != null) constraints.add(declared);
+            if (key == QueryKey.PROPERTY) {
+                boolean matched = false;
+                for (var entry : schema.path("patternProperties").properties()) {
+                    try {
+                        if (Pattern.compile(entry.getKey()).matcher(name).find()) {
+                            matched = true;
+                            constraints.add(entry.getValue());
+                        }
+                    } catch (PatternSyntaxException ignored) {
+                        // Full validation reports malformed schema expressions.
+                    }
+                }
+                if (!matched && declared == null && schema.has("additionalProperties")) {
+                    constraints.add(schema.get("additionalProperties"));
+                }
+            }
+        }
+        for (String keyword : List.of("allOf", "anyOf", "oneOf")) {
+            if (!schema.has(keyword)) continue;
+            List<JsonNode> children = new ArrayList<>();
+            for (JsonNode branch : schema.path(keyword)) {
+                JsonNode child = queryChild(branch, name, key, visiting);
+                if (child != null) children.add(child);
+            }
+            if (!children.isEmpty()) {
+                constraints.add(combine(object, "allOf".equals(keyword) ? "allOf" : "anyOf", children));
+            }
+        }
+        return combine(object, "allOf", constraints);
+    }
+
+    private static JsonNode combine(ObjectNode parent, String keyword, List<JsonNode> schemas) {
+        if (schemas.isEmpty()) return null;
+        Set<JsonNode> unique = new LinkedHashSet<>();
+        for (JsonNode schema : schemas) {
+            // An open field projected from another parent supplies no decoding hint.
+            // Keep open choices inside a field's own anyOf or oneOf intact.
+            if ((schema.isBoolean() && schema.asBoolean()) || (schema.isObject() && schema.isEmpty())) continue;
+            if (schema.size() == 1 && schema.path(keyword).isArray()) {
+                schema.get(keyword).forEach(unique::add);
+            } else {
+                unique.add(schema);
+            }
+        }
+        if (unique.isEmpty()) return schemas.get(0);
+        if (unique.size() == 1) return unique.iterator().next();
+        ObjectNode result = parent.objectNode();
+        result.putArray(keyword).addAll(unique);
+        return result;
+    }
+
+    // An open alternative permits text but does not identify it as the
+    // intended representation. Require a matching scalar choice first.
+    boolean matchesScalarChoice(JsonNode schema, JsonNode value, String name) {
+        for (String keyword : List.of("anyOf", "oneOf")) {
+            if (!schema.has(keyword)) continue;
+            boolean scalar = false;
+            boolean matched = false;
+            for (JsonNode child : schema.path(keyword)) {
+                if (!queryShapes(child).contains(Shape.SCALAR)) continue;
+                scalar = true;
+                if (matchesScalarChoice(child, value, name) && validateQuery(value, child, name) == null) {
+                    matched = true;
+                    break;
+                }
+            }
+            if (scalar && !matched) return false;
+        }
+        for (JsonNode child : schema.path("allOf")) {
+            if (!matchesScalarChoice(child, value, name)) return false;
+        }
+        return true;
     }
 
     Set<Shape> queryShapes(JsonNode schema) {
         Set<Shape> shapes = EnumSet.noneOf(Shape.class);
         collectShapes(schema, shapes, new HashSet<>());
+        if (shapes.contains(Shape.ARRAY) && shapes.contains(Shape.OBJECT)
+                && requiresArray(schema, new HashSet<>())) return EnumSet.of(Shape.ARRAY);
         return shapes;
+    }
+
+    // An allOf constraint still requires an array when sibling schemas
+    // are open or supply unrelated object keywords.
+    private boolean requiresArray(JsonNode schema, Set<String> visited) {
+        if (hasType(schema, "array") && !hasType(schema, "object")) return true;
+        String ref = schema.path("$ref").asText("");
+        if (jsonNode != null && ref.startsWith("#/components/schemas/") && visited.add(ref)
+                && requiresArray(jsonNode.at(ref.substring("#/components".length())), visited)) return true;
+        for (JsonNode child : schema.path("allOf")) {
+            if (requiresArray(child, visited)) return true;
+        }
+        return false;
     }
 
     private void collectShapes(JsonNode schema, Set<Shape> shapes, Set<String> visited) {
         if (hasScalarType(schema)) shapes.add(Shape.SCALAR);
-        if (hasType(schema, "array") || schema.has("items")) shapes.add(Shape.ARRAY);
-        if (hasType(schema, "object") || schema.has("properties")) shapes.add(Shape.OBJECT);
+        if (hasType(schema, "array") || (!schema.has("type") && schema.has("items"))) shapes.add(Shape.ARRAY);
+        // An unconstrained alternative also accepts maps. Do not let loose
+        // array matching count the same map twice in a oneOf.
+        boolean unconstrained = (schema.isObject() && schema.isEmpty()) || (schema.isBoolean() && schema.asBoolean());
+        if (unconstrained || hasType(schema, "object") || (!schema.has("type") && (schema.has("properties")
+                || schema.has("required") || schema.has("patternProperties") || schema.has("additionalProperties")))) {
+            shapes.add(Shape.OBJECT);
+        }
         String ref = schema.path("$ref").asText("");
         if (jsonNode != null && ref.startsWith("#/components/schemas/") && visited.add(ref)) {
             collectShapes(jsonNode.at(ref.substring("#/components".length())), shapes, visited);

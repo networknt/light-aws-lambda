@@ -170,6 +170,16 @@ public class RequestValidator {
         }
     }
 
+    // Shape probes only need a yes/no result. The final parameter check supplies the error location.
+    private final class PropertyChecks {
+        private final Map<JsonNode, Function<JsonNode, Status>> prepared = new HashMap<>();
+
+        boolean matches(JsonNode schema, JsonNode value) {
+            return prepared.computeIfAbsent(schema, key -> schemaValidator.prepareParameter(key, null, true))
+                    .apply(value) == null;
+        }
+    }
+
     private Status validateRequestParameters(final APIGatewayProxyRequestEvent requestEvent, final NormalisedPath requestPath, final OpenApiOperation openApiOperation) {
         // An operation replaces the entire path-item parameter with the same name and location.
         Map<ParameterKey, Parameter> effective = new LinkedHashMap<>();
@@ -180,20 +190,21 @@ public class RequestValidator {
             effective.put(ParameterKey.of(parameter), parameter);
         }
 
-        Status status = validatePathParameters(requestEvent, requestPath, openApiOperation, effective.values());
+        PropertyChecks properties = new PropertyChecks();
+        Status status = validatePathParameters(requestEvent, requestPath, openApiOperation, effective.values(), properties);
         if (status != null) return status;
 
-        status = validateQueryParameters(requestEvent, openApiOperation, effective.values());
+        status = validateQueryParameters(requestEvent, openApiOperation, effective.values(), properties);
         if (status != null) return status;
 
-        status = validateHeaderParameters(requestEvent, openApiOperation, effective.values());
+        status = validateHeaderParameters(requestEvent, openApiOperation, effective.values(), properties);
         if (status != null) return status;
 
         return validateCookieParameters(requestEvent, effective.values());
     }
 
     private Status validatePathParameters(final APIGatewayProxyRequestEvent requestEvent, final NormalisedPath requestPath,
-                                          final OpenApiOperation openApiOperation, final Collection<Parameter> parameters) {
+                                          final OpenApiOperation openApiOperation, final Collection<Parameter> parameters, PropertyChecks properties) {
         NormalisedPath template = openApiOperation.getPathString();
         for (Parameter parameter : parameters) {
             if (!ParameterType.is(parameter.getIn(), ParameterType.PATH)) continue;
@@ -209,7 +220,7 @@ public class RequestValidator {
                 String segment = requestPath.part(i);
                 if (value == null) value = segment;
                 // Prefer the raw segment when the named value is its decoded form.
-                // Escaped delimiters must remain data until after simple-style splitting.
+                // Escaped delimiters must remain data until after splitting the path value.
                 if (requestEvent.getRequestContext() != null
                         && (value.equals(segment) || value.equals(decodePathSegment(segment)))) {
                     value = segment;
@@ -218,14 +229,51 @@ public class RequestValidator {
                 break;
             }
             if (value != null) {
-                ParameterCheck check = new ParameterCheck(parameter);
-                Status status = parameter.getStyle() == null || "simple".equals(parameter.getStyle())
-                        ? validateSimple(List.of(value), check, new ParameterShape(parameter.getSchema()), encoded)
-                        : check.validate(encoded ? decodePathSegment(value) : value);
+                ParameterCheck check = new ParameterCheck(parameter, properties);
+                ParameterShape shape = new ParameterShape(parameter.getSchema());
+                String style = parameter.getStyle();
+                Status status;
+                if (style == null || "simple".equals(style)) {
+                    status = validateSimple(List.of(value), check, shape, encoded);
+                } else if (shape.array && ("label".equals(style) || "matrix".equals(style))) {
+                    status = validateStyledPathArray(value, check, shape, encoded);
+                } else {
+                    status = check.validate(encoded ? decodePathSegment(value) : value);
+                }
                 if (status != null) return status;
             }
         }
         return null;
+    }
+
+    private Status validateStyledPathArray(String value, ParameterCheck check, ParameterShape shape, boolean encoded) {
+        Parameter parameter = check.parameter;
+        boolean matrix = "matrix".equals(parameter.getStyle());
+        String assignment = parameter.getName() + "=";
+        String prefix = matrix ? ";" + assignment : ".";
+        if (!value.startsWith(prefix)) return invalidSimple(parameter, null);
+        String payload = value.substring(prefix.length());
+        if (!parameter.isExplode()) {
+            if (matrix && payload.contains(";")) return invalidSimple(parameter, null);
+            return validateSimple(List.of(payload), check, shape, encoded);
+        }
+
+        // Exploded labels repeat the dot, while matrix arrays repeat the entire named prefix.
+        String[] parts = payload.split(matrix ? ";" : "\\.", -1);
+        if (shape.scalar && parts.length == 1) {
+            Status scalar = check.validate(encoded ? decodePathSegment(payload) : payload);
+            if (scalar == null || !SchemaValidator.VALIDATOR_SCHEMA.equals(scalar.getCode())) return scalar;
+        }
+        var array = Config.getInstance().getMapper().createArrayNode();
+        for (int i = 0; i < parts.length; i++) {
+            String item = parts[i];
+            if (matrix && i > 0) {
+                if (!item.startsWith(assignment)) return invalidSimple(parameter, null);
+                item = item.substring(assignment.length());
+            }
+            array.add(encoded ? decodePathSegment(item) : item);
+        }
+        return check.validate(array);
     }
 
     private static String decodePathSegment(String segment) {
@@ -256,7 +304,7 @@ public class RequestValidator {
     }
 
     private Status validateQueryParameters(APIGatewayProxyRequestEvent event, OpenApiOperation operation,
-                                           Collection<Parameter> parameters) {
+                                           Collection<Parameter> parameters, PropertyChecks properties) {
         Map<String, List<String>> query = new LinkedHashMap<>();
         if (event.getQueryStringParameters() != null) {
             event.getQueryStringParameters().forEach((name, value) -> {
@@ -271,14 +319,14 @@ public class RequestValidator {
         }
         for (Parameter parameter : parameters) {
             if (!ParameterType.is(parameter.getIn(), ParameterType.QUERY)) continue;
-            Status status = validateQueryParameter(query, operation, parameter);
+            Status status = validateQueryParameter(query, operation, parameter, properties);
             if (status != null) return status;
         }
         return null;
     }
 
-    private Status validateQueryParameter(Map<String, List<String>> query, OpenApiOperation operation, Parameter parameter) {
-        ParameterCheck check = new ParameterCheck(parameter);
+    private Status validateQueryParameter(Map<String, List<String>> query, OpenApiOperation operation, Parameter parameter, PropertyChecks properties) {
+        ParameterCheck check = new ParameterCheck(parameter, properties);
         String name = parameter.getName();
         String style = parameter.getStyle() == null ? "form" : parameter.getStyle();
         boolean explode = parameter.getExplode() == null ? "form".equals(style) : parameter.isExplode();
@@ -310,7 +358,7 @@ public class RequestValidator {
             }
             // Exploded form objects have no name prefix. Only declared keys can be attributed to them.
             if (!deep && !shape.hasProperties()) return null;
-            return validateExplodedObject(query, check, deep, operation, new QueryField(check.schema(), shape));
+            return validateExplodedObject(query, check, deep, operation, new QueryField(check, shape));
         }
         if (shape.array) {
             if (shape.scalar && values.size() == 1 && singleValue(values, parameter) != null
@@ -319,7 +367,7 @@ public class RequestValidator {
             return array == null ? missingQuery(parameter, operation) : check.validate(array);
         }
         if (shape.object) {
-            QueryField root = new QueryField(check.schema(), shape);
+            QueryField root = new QueryField(check, shape);
             var object = Config.getInstance().getMapper().createObjectNode();
             for (String text : values) {
                 if (text == null || (text.isEmpty() && !parameter.isAllowEmptyValue())) continue;
@@ -390,19 +438,22 @@ public class RequestValidator {
     // Top-level parameter presence and cookie handling use ParameterShape.
     // Only nested fields infer possible values from untyped object keywords.
     private final class QueryField {
+        final PropertyChecks checks;
         final JsonNode schema;
         final boolean array;
         final boolean object;
         final boolean scalar;
 
-        QueryField(JsonNode schema, ParameterShape root) {
-            this.schema = schema;
+        QueryField(ParameterCheck check, ParameterShape root) {
+            checks = check.properties;
+            schema = check.schema();
             array = root.array;
             object = root.object;
             scalar = root.scalar;
         }
 
-        QueryField(JsonNode schema) {
+        QueryField(PropertyChecks checks, JsonNode schema) {
+            this.checks = checks;
             this.schema = schema;
             Set<SchemaValidator.Shape> shapes = schema == null ? Set.of() : schemaValidator.queryShapes(schema);
             array = shapes.contains(SchemaValidator.Shape.ARRAY);
@@ -411,30 +462,30 @@ public class RequestValidator {
         }
 
         QueryField property(String name, boolean deep) {
-            return new QueryField(schemaValidator.queryChild(schema, name,
+            return new QueryField(checks, schemaValidator.queryChild(schema, name,
                     deep ? SchemaValidator.QueryKey.PROPERTY : SchemaValidator.QueryKey.DECLARED_ONLY));
         }
 
         QueryField items() {
-            return new QueryField(schemaValidator.queryChild(schema, "", SchemaValidator.QueryKey.ITEM));
+            return new QueryField(checks, schemaValidator.queryChild(schema, "", SchemaValidator.QueryKey.ITEM));
         }
 
-        boolean accepts(JsonNode value, Parameter parameter) {
+        boolean accepts(JsonNode value) {
             if (schema == null || value == null) return false;
             if (schema.isBoolean()) return schema.asBoolean();
-            if (value.isTextual() && !schemaValidator.matchesScalarChoice(schema, value, parameter.getName())) return false;
-            return schemaValidator.validateQuery(value, schema, parameter.getName()) == null;
+            if (value.isTextual() && !schemaValidator.matchesScalarChoice(schema, child -> checks.matches(child, value))) return false;
+            return checks.matches(schema, value);
         }
     }
 
-    // Compact query objects and simple header objects carry one text token per property.
+    // Compact query objects and simple header and path objects carry one text token per property.
     private static void putCompactField(ObjectNode object, String key, String value,
                                         QueryField property, Parameter parameter) {
         JsonNode field = new TextNode(value);
-        if (property.array && (!property.scalar || !property.accepts(field, parameter))) {
+        if (property.array && (!property.scalar || !property.accepts(field))) {
             var items = object.putArray(key);
-            // A blank header array property is present, with zero items.
-            if (!value.isEmpty() || !ParameterType.is(parameter.getIn(), ParameterType.HEADER)) items.add(field);
+            // A blank header or path array property is present, with zero items.
+            if (!value.isEmpty() || ParameterType.is(parameter.getIn(), ParameterType.QUERY)) items.add(field);
         } else {
             object.set(key, field);
         }
@@ -536,7 +587,7 @@ public class RequestValidator {
             if (list && shape.scalar && !shape.array) return MissingNode.getInstance();
             String text = singleValue(node.values, parameter);
             JsonNode field = text == null ? null : new TextNode(text);
-            if (list || (shape.array && (!shape.scalar || !shape.accepts(field, parameter)))) {
+            if (list || (shape.array && (!shape.scalar || !shape.accepts(field)))) {
                 return readArray(node.values, parameter, true, "form");
             }
             return field;
@@ -554,7 +605,7 @@ public class RequestValidator {
                 JsonNode rows = decodeFields(node, shape, parameter, true, shape.items());
                 if (rows != null && !rows.isMissingNode()) {
                     JsonNode array = compactRows((ObjectNode) rows);
-                    if (!shape.object || shape.accepts(array, parameter)) return array;
+                    if (!shape.object || shape.accepts(array)) return array;
                 } else if (!shape.object) {
                     return rows;
                 }
@@ -667,16 +718,52 @@ public class RequestValidator {
     }
 
     private Status validateHeaderParameters(APIGatewayProxyRequestEvent event, OpenApiOperation operation,
-                                            Collection<Parameter> parameters) {
+                                            Collection<Parameter> parameters, PropertyChecks properties) {
         for (Parameter parameter : parameters) {
             if (!ParameterType.is(parameter.getIn(), ParameterType.HEADER)) continue;
-            Status status = validateHeader(event, operation, parameter);
+            Status status = validateHeader(event, operation, parameter, properties);
             if (status != null) return status;
         }
         return null;
     }
 
-    private Status validateHeader(APIGatewayProxyRequestEvent event, OpenApiOperation operation, Parameter parameter) {
+    private static boolean isHeaderCopy(List<String> lines, String value) {
+        if (lines.isEmpty()) return false;
+        String trimmed = trimHeader(value);
+        for (String line : lines) {
+            if (trimmed.equals(trimHeader(line))) return true;
+        }
+        if (lines.size() < 2) return false;
+
+        // Match only the ordered join. Preserve commas and whitespace within each original line.
+        int offset = 0;
+        for (int i = 0; i < lines.size(); i++) {
+            if (i > 0) {
+                if (offset == trimmed.length() || trimmed.charAt(offset) != ',') return false;
+                offset++;
+            }
+            while (offset < trimmed.length() && headerSpace(trimmed.charAt(offset))) offset++;
+            String line = trimHeader(lines.get(i));
+            if (!trimmed.startsWith(line, offset)) return false;
+            offset += line.length();
+            while (offset < trimmed.length() && headerSpace(trimmed.charAt(offset))) offset++;
+        }
+        return offset == trimmed.length();
+    }
+
+    private static String trimHeader(String value) {
+        int start = 0;
+        int end = value.length();
+        while (start < end && headerSpace(value.charAt(start))) start++;
+        while (end > start && headerSpace(value.charAt(end - 1))) end--;
+        return value.substring(start, end);
+    }
+
+    private static boolean headerSpace(char c) {
+        return c == ' ' || c == '\t';
+    }
+
+    private Status validateHeader(APIGatewayProxyRequestEvent event, OpenApiOperation operation, Parameter parameter, PropertyChecks properties) {
         String name = parameter.getName();
         List<String> values = new ArrayList<>();
         if (event.getMultiValueHeaders() != null) {
@@ -693,7 +780,7 @@ public class RequestValidator {
         List<String> singles = new ArrayList<>();
         if (event.getHeaders() != null) {
             event.getHeaders().forEach((key, value) -> {
-                if (name.equalsIgnoreCase(key) && value != null && !values.contains(value)) singles.add(value);
+                if (name.equalsIgnoreCase(key) && value != null && !isHeaderCopy(values, value)) singles.add(value);
             });
         }
         if (values.isEmpty() && singles.isEmpty()) {
@@ -701,7 +788,7 @@ public class RequestValidator {
                     ? new Status(VALIDATOR_REQUEST_PARAMETER_HEADER_MISSING, name, operation.getPathString().original())
                     : null;
         }
-        ParameterCheck check = new ParameterCheck(parameter);
+        ParameterCheck check = new ParameterCheck(parameter, properties);
         ParameterShape shape = new ParameterShape(parameter.getSchema());
         if (!values.isEmpty()) {
             Status status = validateSimple(values, check, shape, false);
@@ -750,7 +837,7 @@ public class RequestValidator {
                 return arrayError;
             }
         }
-        return validateSimpleObject(parts, check, new QueryField(check.schema(), shape), arrayError, encoded);
+        return validateSimpleObject(parts, check, new QueryField(check, shape), arrayError, encoded);
     }
 
     private Status validateSimpleObject(List<String> parts, ParameterCheck check, QueryField root,
@@ -812,10 +899,16 @@ public class RequestValidator {
     // value is present and reuse it for all occurrences and alternative forms.
     private final class ParameterCheck {
         private final Parameter parameter;
+        private final PropertyChecks properties;
         private JsonNode schema;
         private Function<JsonNode, Status> validator;
 
         ParameterCheck(Parameter parameter) {
+            this(parameter, new PropertyChecks());
+        }
+
+        ParameterCheck(Parameter parameter, PropertyChecks properties) {
+            this.properties = properties;
             this.parameter = parameter;
         }
 
@@ -856,8 +949,7 @@ public class RequestValidator {
             }
             boolean collections = ParameterType.is(parameter.getIn(), ParameterType.QUERY)
                     || ParameterType.is(parameter.getIn(), ParameterType.HEADER)
-                    || (ParameterType.is(parameter.getIn(), ParameterType.PATH)
-                        && (parameter.getStyle() == null || "simple".equals(parameter.getStyle())));
+                    || ParameterType.is(parameter.getIn(), ParameterType.PATH);
             return schemaValidator.prepareParameter(model, parameter.getName(), collections);
         }
     }

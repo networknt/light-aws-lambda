@@ -278,11 +278,12 @@ public class RequestValidator {
         // A named value may be either a scalar or a serialized object. Do not force
         // an object interpretation when the specification permits both.
         if (shape.scalar && shape.object && !shape.array && !values.isEmpty()) {
-            if (values.size() > 1) return invalidQuery(parameter);
-            String text = singleValue(values, parameter);
-            if (text != null) {
-                Status status = validateParameterValue(text, parameter);
-                if (status == null || explode || "deepObject".equals(style)) return status;
+            values = values.stream()
+                    .filter(v -> v != null && (!v.isEmpty() || parameter.isAllowEmptyValue()))
+                    .toList();
+            if (!values.isEmpty()) {
+                Status status = validateScalars(values, parameter);
+                if (status == null || values.size() > 1 || explode || "deepObject".equals(style)) return status;
             }
         }
         if ("deepObject".equals(style) || (shape.object && explode && !shape.array)) {
@@ -319,12 +320,7 @@ public class RequestValidator {
                     QueryField property = root.property(parts[i], true);
                     if (property.array && parts[i + 1].isEmpty() && !parameter.isAllowEmptyValue()) continue;
                     if (object.has(parts[i])) return invalidQuery(parameter);
-                    JsonNode field = new StringNode(parts[i + 1]);
-                    if (property.array && (!property.scalar || !property.accepts(field, parameter))) {
-                        object.putArray(parts[i]).add(field);
-                    } else {
-                        object.set(parts[i], field);
-                    }
+                    putCompactField(object, parts[i], parts[i + 1], property, parameter);
                 }
             }
             return object.isEmpty() ? missingQuery(parameter, operation) : validateParameterValue(object, parameter);
@@ -419,6 +415,17 @@ public class RequestValidator {
             if (schema.isBoolean()) return schema.asBoolean();
             if (value.isString() && !schemaValidator.matchesScalarChoice(schema, value, parameter.getName())) return false;
             return schemaValidator.validateQuery(value, schema, parameter.getName()) == null;
+        }
+    }
+
+    // Compact query objects and simple header objects carry one text token per property.
+    private static void putCompactField(ObjectNode object, String key, String value,
+                                        QueryField property, Parameter parameter) {
+        JsonNode field = new StringNode(value);
+        if (property.array && (!property.scalar || !property.accepts(field, parameter))) {
+            object.putArray(key).add(field);
+        } else {
+            object.set(key, field);
         }
     }
 
@@ -683,22 +690,78 @@ public class RequestValidator {
                     : null;
         }
         ParameterShape shape = new ParameterShape(parameter.getSchema());
-        if (shape.array && !shape.scalar && !shape.object) {
-            // OpenAPI simple-style arrays span all header lines, including comma-separated items.
-            var array = Config.getInstance().getMapper().createArrayNode();
-            for (String value : values) {
-                for (String item : value.split(",")) {
-                    String trimmed = item.trim();
-                    if (!trimmed.isEmpty()) array.add(trimmed);
-                }
+        if (!shape.array && !shape.object) return validateScalars(values, parameter);
+
+        // Preserve scalar text (including commas) before trying simple-style decoding.
+        // Repeated lines form a single list when the parameter allows arrays.
+        if (shape.scalar) {
+            List<String> candidates = shape.array && values.size() > 1
+                    ? values.stream().filter(value -> !value.isBlank()).toList() : values;
+            if (!shape.array || candidates.size() == 1) {
+                Status scalar = validateScalars(candidates, parameter);
+                if (scalar == null || !SchemaValidator.VALIDATOR_SCHEMA.equals(scalar.getCode())) return scalar;
             }
-            return validateParameterValue(array, parameter);
         }
+
+        List<String> parts = new ArrayList<>();
+        boolean compact = shape.object && !parameter.isExplode();
+        for (String value : values) {
+            String[] items = value.split(",", -1);
+            for (int i = 0; i < items.length; i++) {
+                String item = items[i].trim();
+                // In a compact object, "role," supplies an empty value, whereas
+                // "role,admin," ends a complete pair with an extra separator.
+                boolean trailingKey = i == items.length - 1 && parts.size() % 2 == 0;
+                if (item.isEmpty() && (!compact || trailingKey)) continue;
+                parts.add(item);
+            }
+        }
+        Status arrayError = null;
+        if (shape.array) {
+            var array = Config.getInstance().getMapper().createArrayNode();
+            for (String part : parts) {
+                if (!part.isEmpty()) array.add(part);
+            }
+            arrayError = validateParameterValue(array, parameter);
+            if (arrayError == null || !shape.object || !SchemaValidator.VALIDATOR_SCHEMA.equals(arrayError.getCode())) {
+                return arrayError;
+            }
+        }
+        return validateHeaderObject(parts, parameter, new QueryField(parameter, shape), arrayError);
+    }
+
+    private Status validateScalars(List<String> values, Parameter parameter) {
         for (String value : values) {
             Status status = validateParameterValue(value, parameter);
             if (status != null) return status;
         }
         return null;
+    }
+
+    private Status validateHeaderObject(List<String> parts, Parameter parameter, QueryField root, Status arrayError) {
+        var object = Config.getInstance().getMapper().createObjectNode();
+        boolean explode = parameter.isExplode();
+        for (int i = 0; i < parts.size(); i++) {
+            String key = parts.get(i);
+            String value;
+            if (explode) {
+                int equals = key.indexOf('=');
+                if (equals < 1) return invalidHeader(parameter, arrayError);
+                value = key.substring(equals + 1).trim();
+                key = key.substring(0, equals).trim();
+            } else {
+                if (++i == parts.size()) return invalidHeader(parameter, arrayError);
+                value = parts.get(i);
+            }
+            if (key.isEmpty() || object.has(key)) return invalidHeader(parameter, arrayError);
+            putCompactField(object, key, value, root.property(key, true), parameter);
+        }
+        return validateParameterValue(object, parameter);
+    }
+
+    private static Status invalidHeader(Parameter parameter, Status arrayError) {
+        if (arrayError != null) return arrayError;
+        return new Status(SchemaValidator.VALIDATOR_SCHEMA, "Invalid header serialization for " + parameter.getName());
     }
 
     /**
@@ -729,8 +792,12 @@ public class RequestValidator {
             LOG.error("Unable to load schema for {} parameter {}", parameter.getIn(), parameter.getName());
             return new Status(SchemaValidator.VALIDATOR_SCHEMA_INVALID_JSON, "Unable to load parameter schema");
         }
-        return ParameterType.is(parameter.getIn(), ParameterType.QUERY)
-                ? schemaValidator.validateQuery(value, schema, parameter.getName())
-                : schemaValidator.validate(value, schema, parameter.getName());
+        // Both locations decode collections before validation. Guard competing
+        // array alternatives against loose matches on raw text and objects.
+        if (ParameterType.is(parameter.getIn(), ParameterType.QUERY)
+                || ParameterType.is(parameter.getIn(), ParameterType.HEADER)) {
+            return schemaValidator.validateQuery(value, schema, parameter.getName());
+        }
+        return schemaValidator.validate(value, schema, parameter.getName());
     }
 }

@@ -525,7 +525,7 @@ public class SchemaValidator {
 
     private static Status validationFailure(Exception e) {
         LOG.error("Unable to validate the value against the OpenAPI schema", e);
-        return new Status(VALIDATOR_SCHEMA_INVALID_JSON, e.getMessage());
+        return new Status(VALIDATOR_SCHEMA_INVALID_JSON, "Schema validation failed");
     }
 
     private SchemaRegistry getRegistry(boolean typeLoose, boolean nullableKeywordEnabled,

@@ -356,11 +356,11 @@ public class LambdaFunctionHandler implements LightHttpHandler {
 
     static APIGatewayProxyRequestEvent createRequestEvent(HttpServerExchange exchange) {
         String httpMethod = exchange.getRequestMethod().toString();
-        String requestPath = exchange.getRequestPath();
         Map<String, String> headers = convertHeaders(exchange.getRequestHeaders());
         APIGatewayProxyRequestEvent requestEvent = new APIGatewayProxyRequestEvent();
         convertQueryParameters(exchange, requestEvent);
         Map<String, String> pathParameters = convertPathParameters(exchange.getPathParameters());
+        String requestPath = restoreMatrixPath(exchange, pathParameters);
         String body = exchange.getAttachment(AttachmentConstants.REQUEST_BODY_STRING);
         if(logger.isTraceEnabled()) {
             logger.trace("requestPath = {} httpMethod = {} body = {}", requestPath, httpMethod, body);
@@ -409,6 +409,38 @@ public class LambdaFunctionHandler implements LightHttpHandler {
         });
         event.setQueryStringParameters(first);
         event.setMultiValueQueryStringParameters(all);
+    }
+
+    // Undertow strips matrix fields from requestPath and splits even escaped commas
+    // in pathParameters. Read the wire syntax before deciding where items end.
+    private static String restoreMatrixPath(HttpServerExchange exchange, Map<String, String> parameters) {
+        String path = exchange.getRequestPath();
+        String uri = exchange.getRequestURI();
+        if (uri == null || uri.indexOf(';') < 0) return path;
+
+        PathTemplateMatch match = exchange.getAttachment(PathTemplateMatch.ATTACHMENT_KEY);
+        Map<String, StringBuilder> fields = new HashMap<>();
+        String[] raw = uri.split("/", -1);
+        String[] decoded = path.split("/", -1);
+        for (int i = 0; i < raw.length; i++) {
+            int start = raw[i].indexOf(';');
+            if (start < 0) continue;
+            // Restore a standalone matrix segment for downstream OpenAPI route matching.
+            // Leave decoded route values and rewritten paths intact.
+            if (start == 0 && raw.length == decoded.length && decoded[i].isEmpty()) decoded[i] = raw[i];
+            for (String field : raw[i].substring(start + 1).split(";")) {
+                int equals = field.indexOf('=');
+                String name = equals < 0 ? field : field.substring(0, equals);
+                if (name.isEmpty() || !parameters.containsKey(name)) continue;
+                if (match != null && match.getParameters().containsKey(name)) {
+                    parameters.put(name, match.getParameters().get(name));
+                    continue;
+                }
+                fields.computeIfAbsent(name, key -> new StringBuilder()).append(';').append(field);
+            }
+        }
+        fields.forEach((name, value) -> parameters.put(name, value.toString()));
+        return String.join("/", decoded);
     }
 
     private static Map<String, String> convertPathParameters(Map<String, Deque<String>> params) {

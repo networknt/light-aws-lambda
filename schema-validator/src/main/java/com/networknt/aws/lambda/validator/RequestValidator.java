@@ -273,11 +273,17 @@ public class RequestValidator {
             payload = value.substring(1);
         }
 
+        // Only exploded collections may consume additional matrix segments.
+        boolean multipleSegments = matrix && payload.contains(";");
+        if (!shape.array && !shape.object) {
+            if (multipleSegments) return invalidSimple(parameter, null);
+            return check.validate(encoded ? decodePathSegment(payload) : payload);
+        }
+
         // A dot can belong to a scalar such as a version number, even for exploded labels.
-        if ((shape.scalar || (!shape.array && !shape.object)) && (!matrix || !payload.contains(";"))) {
+        if (shape.scalar && !multipleSegments) {
             Status scalar = check.validate(encoded ? decodePathSegment(payload) : payload);
-            if (scalar == null || (!shape.array && !shape.object)
-                    || !SchemaValidator.VALIDATOR_SCHEMA.equals(scalar.getCode())) return scalar;
+            if (scalar == null || !SchemaValidator.VALIDATOR_SCHEMA.equals(scalar.getCode())) return scalar;
         }
 
         if (matrix && explode) {

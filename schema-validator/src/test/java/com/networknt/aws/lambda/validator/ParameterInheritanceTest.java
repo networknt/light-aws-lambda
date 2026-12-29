@@ -459,21 +459,37 @@ class ParameterInheritanceTest {
     }
 
     @Test
-    void matrixValuesFromInvokerHaveNoPrefix() throws Exception {
-        String definition = """
-                "style":"matrix","schema":{"type":"array","items":{"type":"integer"}}
-                """;
-        String parameter = "{\"in\":\"path\",\"name\":\"petId\",\"required\":true," + definition + "}";
-        assertNull(validate(parameter, "", null, Map.of("petId", "1,2"), null, "/stores/main/pets/", null));
-        assertNull(validate(parameter, "", null, Map.of("petId", "1"), null, "/stores/main/pets/", null));
-        assertEquals("ERR11004", validate(parameter, "", null, Map.of("petId", "1,bad"), null,
-                "/stores/main/pets/", null).getCode());
-        assertEquals("ERR11004", pathValue(definition, "1,2", "1,2").getCode());
+    void explodedMatrixScalarsRejectExtraSegments() throws Exception {
+        String style = "\"style\":\"matrix\",\"explode\":true,\"schema\":";
+        for (String schema : new String[]{
+                "{\"type\":\"integer\"}", "{\"enum\":[\"1\"]}", "{\"type\":\"string\",\"maxLength\":1}",
+                "{\"$ref\":\"#/components/schemas/Missing\"}"}) {
+            for (String value : new String[]{";petId=bad;", ";petId=1;", ";petId=1;petId=bad"}) {
+                Status status = pathValue(style + schema, value, null);
+                assertNotNull(status, schema + " " + value);
+                assertEquals("ERR11004", status.getCode(), schema + " " + value);
+            }
+        }
+        assertNull(pathValue(style + "{\"type\":\"integer\"}", ";petId=1", null));
+        assertNull(pathValue(style + "{\"enum\":[\"a;b\"]}", ";petId=a%3Bb", ";petId=a;b"));
+    }
 
-        String exploded = parameter.replace("\"style\"", "\"explode\":true,\"style\"");
-        assertNull(validate(exploded, "", null, Map.of("petId", "1"), null, "/stores/main/pets/", null));
-        assertEquals("ERR11004", validate(exploded, "", null, Map.of("petId", "bad"), null,
-                "/stores/main/pets/", null).getCode());
+    @Test
+    void matrixValuesFromInvokerHaveNoPrefix() throws Exception {
+        // Undertow splits both compact and exploded arrays. The invoker forwards only the first item.
+        for (boolean explode : new boolean[]{false, true}) {
+            String definition = """
+                    "style":"matrix","explode":%s,"schema":{"type":"array","items":{"type":"integer"}}
+                    """.formatted(explode);
+            String parameter = "{\"in\":\"path\",\"name\":\"petId\",\"required\":true," + definition + "}";
+            assertNull(validate(parameter, "", null, Map.of("petId", "1"), null, "/stores/main/pets/", null));
+            assertEquals("ERR11004", validate(parameter, "", null, Map.of("petId", "bad"), null,
+                    "/stores/main/pets/", null).getCode());
+            String pair = parameter.replace("\"items\"", "\"minItems\":2,\"items\"");
+            assertEquals("ERR11004", validate(pair, "", null, Map.of("petId", "1"), null,
+                    "/stores/main/pets/", null).getCode());
+            assertEquals("ERR11004", pathValue(definition, "1,2", "1,2").getCode());
+        }
     }
 
     @Test

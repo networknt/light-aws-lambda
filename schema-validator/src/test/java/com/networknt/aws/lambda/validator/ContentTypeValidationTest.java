@@ -219,4 +219,74 @@ class ContentTypeValidationTest {
                 """;
         assertNull(validate(content, Map.of("Content-Type", "text/plain; version=2"), "text"));
     }
+
+    @Test
+    void emptyParametersAreIgnoredBetweenAndAfterValues() throws Exception {
+        for (String type : List.of("application/json;", "application/json; charset=utf-8;", "application/json; ;\t;")) {
+            assertNull(validate(JSON_AND_TEXT, Map.of("Content-Type", type), "{\"name\":\"cat\"}"));
+        }
+        var headers = Map.of("Content-Type", "application/json;; version=2; ;");
+        assertNull(validate(V1 + "," + V2.replace("VERSION=2", ";VERSION=2;"), headers, "{\"second\":1}"));
+    }
+
+    @Test
+    void malformedParametersDoNotPreventUnambiguousValidation() throws Exception {
+        for (String extra : List.of("utf-8", "profile=https://x/y", "x=1;x=2", "charset=utf-8;charset=utf8")) {
+            var headers = Map.of("Content-Type", "application/json;" + extra);
+            assertNull(validate(JSON_AND_TEXT, headers, "{\"name\":\"cat\"}"), extra);
+            assertEquals("ERR11004", validate(JSON_AND_TEXT, headers, "{}").getCode(), extra);
+            String content = JSON_AND_TEXT.replace("application/json", "application/json;" + extra);
+            assertNull(validate(content, Map.of(), "{\"name\":\"cat\"}"), extra);
+            var versioned = Map.of("Content-Type", "application/json;" + extra + ";version=2");
+            assertNull(validate(V1 + "," + V2, versioned, "{\"second\":1}"), extra);
+        }
+        var duplicate = Map.of("Content-Type", "application/json;version=1;version=2");
+        assertNull(validate(JSON_AND_TEXT, duplicate, "{\"name\":\"cat\"}"));
+        assertEquals("ERR11108", validate(JSON_AND_TEXT + "," + V2, duplicate, "{}").getCode());
+    }
+
+    @Test
+    void charsetOnlyBreaksTiesBetweenEquivalentVariants() throws Exception {
+        String utf8 = V2.replace("VERSION=2", "VERSION=2;charset=utf-8");
+        var headers = Map.of("Content-Type", "application/json;version=2;charset=utf8");
+        assertNull(validate(utf8, headers, "{\"second\":1}"));
+        assertNull(validate(V1 + "," + utf8, headers, Map.of("Content-Type",
+                List.of("application/json;version=2;charset=other")), "{\"second\":1}"));
+        String other = V1.replace("version=1", "version=2;charset=other");
+        assertNull(validate(other + "," + utf8, Map.of("Content-Type",
+                "application/json;version=2;charset=UTF-8"), "{\"second\":1}"));
+        assertEquals("ERR11108", validate(V1 + "," + utf8, Map.of("Content-Type",
+                "application/json;charset=utf-8"), "{}").getCode());
+    }
+
+    @Test
+    void equivalentKeysPreferExactSpellingThenDeclarationOrder() throws Exception {
+        String mixed = V1.replace("application/json; version=1", "Application/Json");
+        String plain = V2.replace("Application/JSON; VERSION=2", "application/json");
+        for (String keys : List.of(mixed + "," + plain, plain + "," + mixed)) {
+            assertNull(validate(keys, Map.of(), "{\"second\":1}"));
+            assertEquals("ERR11004", validate(keys, Map.of(), "{\"first\":1}").getCode());
+        }
+        assertNull(validate(mixed + "," + plain.replace("application/json", "APPLICATION/JSON"),
+                Map.of(), "{\"first\":1}"));
+    }
+
+    @Test
+    void equivalentVersionKeysPreferCanonicalMediaTypeSpelling() throws Exception {
+        String content = V2.replace("VERSION=2", "version=1") + "," + V1;
+        var headers = Map.of("Content-Type", "application/json;version=1");
+        assertNull(validate(content, headers, "{\"first\":1}"));
+        assertEquals("ERR11004", validate(content, headers, "{\"second\":1}").getCode());
+    }
+
+    @Test
+    void partialMatchWithMoreSuppliedParametersWins() throws Exception {
+        String first = V1.replace("version=1", "profile=other");
+        String second = V2.replace("VERSION=2", "version=2; profile=orders");
+        var headers = Map.of("Content-Type", "application/json; version=2");
+        for (String keys : List.of(first + "," + second, second + "," + first)) {
+            assertNull(validate(keys, headers, "{\"second\":1}"));
+            assertEquals("ERR11004", validate(keys, headers, "{\"first\":1}").getCode());
+        }
+    }
 }

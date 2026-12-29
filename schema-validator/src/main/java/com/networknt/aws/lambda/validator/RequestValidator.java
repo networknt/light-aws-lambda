@@ -217,7 +217,7 @@ public class RequestValidator {
             for (int i = 0; i < template.parts().size() && i < requestPath.parts().size(); i++) {
                 if (!template.isParam(i) || !name.equals(template.paramName(i))) continue;
 
-                // lambda-invoker forwards already-decoded Undertow values without a request context.
+                // Ordinary invoker path values are already decoded by Undertow.
                 String segment = requestPath.part(i);
                 if (value == null) value = segment;
                 // Prefer the raw segment when the named value is its decoded form.
@@ -237,7 +237,10 @@ public class RequestValidator {
                 if (style == null || "simple".equals(style)) {
                     status = validateSimple(List.of(value), check, shape, encoded);
                 } else if ("label".equals(style) || "matrix".equals(style)) {
-                    status = validateStyledPath(value, check, shape, encoded, invokerValue);
+                    // The invoker preserves matrix syntax from the raw URI, including escaped delimiters.
+                    boolean rawMatrix = requestEvent.getRequestContext() == null
+                            && "matrix".equals(style) && value.startsWith(";");
+                    status = validateStyledPath(value, check, shape, encoded || rawMatrix, invokerValue);
                 } else {
                     status = check.validate(encoded ? decodePathSegment(value) : value);
                 }
@@ -256,7 +259,7 @@ public class RequestValidator {
         if (matrix) {
             String name = ";" + parameter.getName();
             if (bareMatrix && !value.startsWith(";")) {
-                // Undertow removes the matrix syntax. The invoker exposes only the first named value.
+                // Undertow removes the matrix syntax. Older invokers expose only the first named value.
                 payload = value;
             } else if (value.equals(name)) {
                 payload = "";

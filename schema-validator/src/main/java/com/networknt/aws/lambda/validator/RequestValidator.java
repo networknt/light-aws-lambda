@@ -278,11 +278,12 @@ public class RequestValidator {
         // A named value may be either a scalar or a serialized object. Do not force
         // an object interpretation when the specification permits both.
         if (shape.scalar && shape.object && !shape.array && !values.isEmpty()) {
-            if (values.size() > 1) return invalidQuery(parameter);
-            String text = singleValue(values, parameter);
-            if (text != null) {
-                Status status = validateParameterValue(text, parameter);
-                if (status == null || explode || "deepObject".equals(style)) return status;
+            values = values.stream()
+                    .filter(v -> v != null && (!v.isEmpty() || parameter.isAllowEmptyValue()))
+                    .toList();
+            if (!values.isEmpty()) {
+                Status status = validateScalars(values, parameter);
+                if (status == null || values.size() > 1 || explode || "deepObject".equals(style)) return status;
             }
         }
         if ("deepObject".equals(style) || (shape.object && explode && !shape.array)) {
@@ -683,22 +684,64 @@ public class RequestValidator {
                     : null;
         }
         ParameterShape shape = new ParameterShape(parameter.getSchema());
-        if (shape.array && !shape.scalar && !shape.object) {
-            // OpenAPI simple-style arrays span all header lines, including comma-separated items.
-            var array = Config.getInstance().getMapper().createArrayNode();
-            for (String value : values) {
-                for (String item : value.split(",")) {
-                    String trimmed = item.trim();
-                    if (!trimmed.isEmpty()) array.add(trimmed);
-                }
-            }
-            return validateParameterValue(array, parameter);
+        if (!shape.array && !shape.object) return validateScalars(values, parameter);
+
+        // Preserve scalar text (including commas) before trying simple-style decoding.
+        // Repeated lines form a single list when the parameter allows arrays.
+        if (shape.scalar && (!shape.array || values.size() == 1)) {
+            Status scalar = validateScalars(values, parameter);
+            if (scalar == null || !SchemaValidator.VALIDATOR_SCHEMA.equals(scalar.getCode())) return scalar;
         }
+
+        List<String> parts = new ArrayList<>();
+        for (String value : values) {
+            for (String item : value.split(",")) {
+                String trimmed = item.trim();
+                if (!trimmed.isEmpty()) parts.add(trimmed);
+            }
+        }
+        if (shape.array) {
+            var array = Config.getInstance().getMapper().createArrayNode();
+            parts.forEach(array::add);
+            Status status = validateParameterValue(array, parameter);
+            if (status == null || !shape.object || !SchemaValidator.VALIDATOR_SCHEMA.equals(status.getCode())) {
+                return status;
+            }
+        }
+        return validateHeaderObject(parts, parameter);
+    }
+
+    private Status validateScalars(List<String> values, Parameter parameter) {
         for (String value : values) {
             Status status = validateParameterValue(value, parameter);
             if (status != null) return status;
         }
         return null;
+    }
+
+    private Status validateHeaderObject(List<String> parts, Parameter parameter) {
+        var object = Config.getInstance().getMapper().createObjectNode();
+        boolean explode = parameter.isExplode();
+        for (int i = 0; i < parts.size(); i++) {
+            String key = parts.get(i);
+            String value;
+            if (explode) {
+                int equals = key.indexOf('=');
+                if (equals < 1) return invalidHeader(parameter);
+                value = key.substring(equals + 1).trim();
+                key = key.substring(0, equals).trim();
+            } else {
+                if (++i == parts.size()) return invalidHeader(parameter);
+                value = parts.get(i);
+            }
+            if (key.isEmpty() || object.has(key)) return invalidHeader(parameter);
+            object.put(key, value);
+        }
+        return validateParameterValue(object, parameter);
+    }
+
+    private static Status invalidHeader(Parameter parameter) {
+        return new Status(SchemaValidator.VALIDATOR_SCHEMA, "Invalid header serialization for " + parameter.getName());
     }
 
     /**
@@ -729,8 +772,12 @@ public class RequestValidator {
             LOG.error("Unable to load schema for {} parameter {}", parameter.getIn(), parameter.getName());
             return new Status(SchemaValidator.VALIDATOR_SCHEMA_INVALID_JSON, "Unable to load parameter schema");
         }
-        return ParameterType.is(parameter.getIn(), ParameterType.QUERY)
-                ? schemaValidator.validateQuery(value, schema, parameter.getName())
-                : schemaValidator.validate(value, schema, parameter.getName());
+        // Both locations decode collections before validation. Guard competing
+        // array alternatives against loose matches on raw text and objects.
+        if (ParameterType.is(parameter.getIn(), ParameterType.QUERY)
+                || ParameterType.is(parameter.getIn(), ParameterType.HEADER)) {
+            return schemaValidator.validateQuery(value, schema, parameter.getName());
+        }
+        return schemaValidator.validate(value, schema, parameter.getName());
     }
 }

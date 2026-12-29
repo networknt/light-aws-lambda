@@ -198,4 +198,117 @@ class ParameterValueTest {
         error("ERR11004", header.check(event("header", ",1,,")));
         error("ERR11004", header.check(event("header", "1,,bad,")));
     }
+
+    private APIGatewayProxyRequestEvent singleHeader(String value) {
+        return new APIGatewayProxyRequestEvent().withHeaders(Map.of("TAG", value));
+    }
+
+    @Test
+    void headerKeywordOrArrayChecksTheSelectedRepresentation() throws Exception {
+        for (String choice : List.of("oneOf", "anyOf")) {
+            var f = fixture("header", """
+                    "schema":{"%s":[{"enum":["all"]},
+                     {"type":"array","minItems":2,"maxItems":2,"items":{"type":"integer"}}]}
+                    """.formatted(choice), "");
+            assertNull(f.check(singleHeader("all")));
+            assertNull(f.check(singleHeader("1,2")));
+            assertNull(f.check(event("header", "1,", ",2,")));
+            assertNull(f.check(event("header", "1", "2").withHeaders(null)));
+            for (String invalid : List.of("bad", "1,bad", "1", " ", "1,,", "1,2,3")) {
+                error("ERR11004", f.check(singleHeader(invalid)));
+            }
+            error("ERR11004", f.check(event("header", "bad", "2")));
+            error("ERR11004", f.check(event("header", "1", "bad")));
+            error("ERR11017", f.check(new APIGatewayProxyRequestEvent()));
+            error("ERR11004", f.validator().validateParameterValue("bad", f.parameter()));
+        }
+    }
+
+    @Test
+    void headerArrayOrObjectChecksItemsAndProperties() throws Exception {
+        var f = fixture("header", """
+                "schema":{"oneOf":[{"type":"array","items":{"type":"integer"}},
+                 {"type":"object","required":["n"],"properties":{"n":{"type":"integer"}}}]}
+                """, "");
+        assertNull(f.check(singleHeader("1,2")));
+        assertNull(f.check(singleHeader("n,2")));
+        assertNull(f.check(event("header", "n", "2")));
+        assertNull(f.check(singleHeader(" ")));
+        error("ERR11004", f.check(singleHeader("x")));
+        error("ERR11004", f.check(singleHeader("n,bad")));
+        error("ERR11004", f.check(event("header", "x", "1")));
+    }
+
+    @Test
+    void simpleObjectHeadersValidatePairsAcrossLines() throws Exception {
+        var f = fixture("header", """
+                "schema":{"type":"object","required":["role","n"],"additionalProperties":false,
+                 "properties":{"role":{"enum":["admin"]},"n":{"type":"integer"}}}
+                """, "");
+        assertNull(f.check(singleHeader("role,admin,n,1")));
+        assertNull(f.check(event("header", " role, admin ", "n, 1").withHeaders(null)));
+        for (String invalid : List.of("role,admin,n,bad", "role,admin,n", "role,admin,n,1,n,2",
+                "role,admin,n,1,x,2", "role,user,n,1", "")) {
+            error("ERR11004", f.check(singleHeader(invalid)));
+        }
+        error("ERR11017", f.check(new APIGatewayProxyRequestEvent()));
+    }
+
+    @Test
+    void explodedObjectHeadersSplitOnlyOnTheFirstEqualsSign() throws Exception {
+        var f = fixture("header", """
+                "explode":true,"schema":{"type":"object","required":["role","n"],
+                 "properties":{"role":{"enum":["admin","a=b"]},"n":{"type":"integer"}}}
+                """, "");
+        assertNull(f.check(singleHeader("role=admin,n=1")));
+        assertNull(f.check(event("header", "role=a=b,", " , n=2")));
+        error("ERR11004", f.check(singleHeader("role=admin,n")));
+        error("ERR11004", f.check(singleHeader("role=admin,n=1,=x")));
+        error("ERR11004", f.check(event("header", "role=admin", "n=bad")));
+        error("ERR11004", f.check(event("header", "role=admin,n=1", "n=2")));
+    }
+
+    @Test
+    void repeatedNamedScalarsRemainValidAlongsideAnObjectAlternative() throws Exception {
+        for (boolean explode : List.of(true, false)) {
+            var f = fixture("query", """
+                    "explode":%s,"schema":{"anyOf":[{"type":"integer"},
+                     {"type":"object","required":["k"],"properties":{"k":{"type":"integer"}}}]}
+                    """.formatted(explode), "");
+            assertNull(f.check(event("query", "1", "2")));
+            assertNull(f.check(event("query", null, "1", "", "2")));
+            error("ERR11000", f.check(event("query", "", null)));
+            error("ERR11004", f.check(event("query", "bad", "2")));
+            error("ERR11004", f.check(event("query", "1", "bad", "2")));
+            error("ERR11004", f.check(event("query", "1", "bad")));
+            if (explode) {
+                assertNull(f.check(new APIGatewayProxyRequestEvent().withQueryStringParameters(Map.of("k", "1"))));
+            } else {
+                assertNull(f.check(event("query", "k,1")));
+                error("ERR11004", f.check(event("query", "k,bad")));
+            }
+        }
+    }
+
+    @Test
+    void scalarOrObjectHeadersRetainRepeatedScalarChecks() throws Exception {
+        var f = fixture("header", """
+                "schema":{"anyOf":[{"type":"integer"},
+                 {"type":"object","required":["k"],"properties":{"k":{"type":"integer"}}}]}
+                """, "");
+        assertNull(f.check(event("header", "1", "2")));
+        assertNull(f.check(singleHeader("k,1")));
+        error("ERR11004", f.check(event("header", "bad", "2")));
+    }
+
+    @Test
+    void headerTypeListChecksBothScalarAndArrayConstraints() throws Exception {
+        var f = fixture("header", """
+                "schema":{"type":["integer","array"],"items":{"type":"integer"}}
+                """, "");
+        assertNull(f.check(singleHeader("3")));
+        assertNull(f.check(singleHeader("1,2")));
+        error("ERR11004", f.check(singleHeader("bad")));
+        error("ERR11004", f.check(event("header", "1", "bad")));
+    }
 }

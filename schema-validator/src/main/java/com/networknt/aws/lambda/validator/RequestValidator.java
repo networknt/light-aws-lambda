@@ -687,7 +687,10 @@ public class RequestValidator {
             // OpenAPI simple-style arrays span all header lines, including comma-separated items.
             var array = Config.getInstance().getMapper().createArrayNode();
             for (String value : values) {
-                for (String item : value.split(",", -1)) array.add(item.trim());
+                for (String item : value.split(",")) {
+                    String trimmed = item.trim();
+                    if (!trimmed.isEmpty()) array.add(trimmed);
+                }
             }
             return validateParameterValue(array, parameter);
         }
